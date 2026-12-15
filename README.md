@@ -16,7 +16,8 @@
 Hold a mouse button (or key), speak in English or French, and `t3-chan` transcribes locally with **whisper.cpp**, routes into your active **T3 Code** thread (or a nested sub-agent / Pilot desktop control goal), then speaks the reply with **Kokoro-82M ONNX** — with word-synced Wayland captions and optional 30 fps Live2D lip-sync.
 
 <p align="center">
-  <img src="docs/screenshots/hero-desktop.png" alt="t3-chan Wayland speech bubble overlay" width="720" />
+  <img src="docs/screenshots/persona-hero.jpg" alt="t3-chan Live2D persona (Mao) with Wayland speech bubble" width="720" /><br/>
+  <em>Default Live2D persona (<strong>Mao</strong> via Waifuland) + speech bubble — real capture under Sway + <code>grim</code></em>
 </p>
 
 ---
@@ -46,7 +47,11 @@ Hold a mouse button (or key), speak in English or French, and `t3-chan` transcri
 
 ## Screenshots
 
-Real captures from a running install (CLI under Xterm; bubble + Pilot grid under headless Sway + `grim`).
+Real captures from a running install (Live2D + bubble under headless Sway + `grim`; CLI under Xterm).
+
+<p align="center">
+  <img src="docs/screenshots/persona-closeup.jpg" alt="t3-chan Live2D persona close-up" width="280" />
+</p>
 
 | Speech bubble | Listening | Pilot coordinate grid |
 |:---:|:---:|:---:|
@@ -83,6 +88,44 @@ Real captures from a running install (CLI under Xterm; bubble + Pilot grid under
   <img src="docs/screenshots/install.png" alt="install.sh dry-run" width="640" /><br/>
   <em><code>./install.sh --dry-run</code></em>
 </p>
+
+---
+
+## Audio examples
+
+Real Kokoro-82M ONNX clips from `t3-chan-tts` (project presets). GitHub won’t play `<audio>` in Markdown — download or open the files:
+
+| Voice preset | Spoken text | File |
+|---|---|---|
+| `anime` | Hi! I'm t3-chan — your local voice assistant for T3 Code. | [anime_hello.ogg](docs/audio/anime_hello.ogg) |
+| `anime_kawaii` | Got it! Running that for you now. | [kawaii_ack.ogg](docs/audio/kawaii_ack.ogg) |
+| `anime_soft` | Done. The patch is ready to review. | [soft_done.ogg](docs/audio/soft_done.ogg) |
+| `anime_fr` | Bonjour ! Je suis prête à t'aider. | [fr_bonjour.ogg](docs/audio/fr_bonjour.ogg) |
+
+Interactive players live on the [GitHub Pages landing](https://sofus633.github.io/t3-chan/) (`docs/index.html`).
+
+---
+
+## Benchmarks
+
+Measured on this machine (not marketing numbers):
+
+| | |
+|---|---|
+| **Host** | Linux `6.12.115+` x86_64 |
+| **CPU** | Intel Xeon, 8 cores @ 2400 MHz |
+| **RAM** | 15 GiB |
+| **Date** | 2026-12-15 |
+
+| Metric | Result | How measured |
+|---|---|---|
+| Pilot mouse dispatch | mean **0.0019 ms**, median **0.0012 ms** (n=50) | `t3-chan-control --dry-run benchmark --iterations 50` |
+| Screenshot capture | **153–262 ms** | Pilot `screenshot` via `grim` on 1920×1200 Sway output |
+| `wl-copy` paste path | median **0.96 ms** (wait); detach spawn **0.22 ms** | `wl-copy` under Sway, 40 runs, ~70-char Unicode string |
+| STT (whisper.cpp `base`) | **913 ms** total (load 198 ms, encode 403 ms) on **4.29 s** audio | `whisper-cli -m ggml-base.bin -f` Kokoro sample WAV |
+| TTS synth (warm) | **0.709 s** for **3.71 s** audio → **RTF 0.191** | `kokoro-onnx` `create()` after warm-up (`af_jessica`, speed 1.1) |
+| TTS pipeline e2e | **2.64 s** for **4.29 s** audio → **RTF 0.616** | `t3-chan-tts --voice anime` (includes process/model load; playback stubbed) |
+| TTS time-to-first-audio | **≈0.71 s** after warm model | Full-sentence synth completes before `pw-play` (pipeline design) |
 
 ---
 

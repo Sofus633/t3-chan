@@ -7,7 +7,7 @@
   <meta name="description" content="Push-to-talk, on-device STT/TTS, Wayland speech bubbles, optional Live2D avatar, and Pilot desktop control for T3 Code on Linux." />
   <meta property="og:title" content="t3-chan" />
   <meta property="og:description" content="Local voice assistant for T3 Code on Linux" />
-  <meta property="og:image" content="screenshots/hero-desktop.png" />
+  <meta property="og:image" content="screenshots/persona-hero.jpg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Syne:wght@600;700;800&display=swap" rel="stylesheet" />
@@ -228,6 +228,65 @@
       background: rgba(255,255,255,0.02);
     }
 
+    .audio-grid {
+      display: grid;
+      gap: 0.85rem;
+    }
+    .audio-card {
+      display: grid;
+      gap: 0.45rem;
+      padding: 1rem 1.1rem;
+      border: 1px solid var(--line);
+      border-radius: 0.7rem;
+      background: rgba(22, 26, 38, 0.7);
+    }
+    .audio-card .meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem 1rem;
+      align-items: baseline;
+      justify-content: space-between;
+    }
+    .audio-card .voice {
+      color: var(--pink);
+      font-weight: 600;
+      font-size: 0.82rem;
+      letter-spacing: 0.02em;
+    }
+    .audio-card .line {
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.86rem;
+    }
+    .audio-card audio { width: 100%; height: 2.2rem; }
+
+    .bench {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.84rem;
+    }
+    .bench th, .bench td {
+      text-align: left;
+      padding: 0.65rem 0.75rem;
+      border-bottom: 1px solid var(--line);
+      vertical-align: top;
+    }
+    .bench th {
+      color: var(--cyan);
+      font-weight: 600;
+      font-size: 0.75rem;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+    }
+    .bench td:first-child { color: var(--ink); font-weight: 500; white-space: nowrap; }
+    .bench td:nth-child(2) { color: var(--ok); font-variant-numeric: tabular-nums; }
+    .bench td:last-child { color: var(--muted); }
+    .bench-meta {
+      margin: 0 0 1rem;
+      color: var(--muted);
+      font-size: 0.82rem;
+    }
+
     footer {
       padding: 2.5rem 0 3rem;
       border-top: 1px solid var(--line);
@@ -254,23 +313,25 @@
       <nav>
         <a href="#features">Features</a>
         <a href="#shots">Screenshots</a>
+        <a href="#audio">Audio</a>
+        <a href="#bench">Benchmarks</a>
         <a href="#install">Install</a>
         <a href="https://github.com/Sofus633/t3-chan">GitHub</a>
       </nav>
     </header>
 
     <section class="hero">
-      <h1>Voice for <em>T3 Code</em> on Linux</h1>
+      <h1>t3<em>-chan</em></h1>
       <p class="tagline">
-        Push-to-talk daemon, local whisper.cpp STT, Kokoro-82M neural TTS,
+        Local voice persona for T3 Code on Linux — push-to-talk, whisper.cpp STT, Kokoro-82M TTS,
         Wayland speech bubbles, optional Live2D avatar, and Pilot ultra-low-latency desktop control.
       </p>
       <div class="cta">
         <a class="btn btn-primary" href="https://github.com/Sofus633/t3-chan">View on GitHub</a>
-        <a class="btn btn-ghost" href="https://github.com/Sofus633/t3-chan#quick-install">Install guide</a>
+        <a class="btn btn-ghost" href="#audio">Hear the voices</a>
       </div>
       <figure class="hero-shot">
-        <img src="screenshots/hero-desktop.png" alt="t3-chan Wayland speech bubble over a dark desktop" width="1920" height="1200" />
+        <img src="screenshots/persona-hero.jpg" alt="t3-chan Live2D persona Mao with Wayland speech bubble" width="1440" height="900" />
       </figure>
     </section>
 
@@ -307,8 +368,12 @@
 
     <section id="shots">
       <h2>Real screenshots</h2>
-      <p class="lead">Captured from a live install — CLI, speech bubble, TTS sample, and Pilot grid. No mockups.</p>
+      <p class="lead">Captured from a live install — Live2D persona, speech bubble, CLI, and Pilot grid. No mockups or AI art.</p>
       <div class="gallery">
+        <figure class="wide">
+          <img src="screenshots/persona-closeup.jpg" alt="t3-chan Live2D persona close-up" width="560" height="800" />
+          <figcaption>Default Live2D persona (Mao via Waifuland) — Sway + <code>grim</code></figcaption>
+        </figure>
         <figure class="third">
           <img src="screenshots/speech-bubble.png" alt="Conversation speech bubbles" width="565" height="276" />
           <figcaption>Wayland speech bubble — user + T3-chan captions</figcaption>
@@ -346,6 +411,83 @@
           <figcaption><code>./install.sh --dry-run</code></figcaption>
         </figure>
       </div>
+    </section>
+
+    <section id="audio">
+      <h2>Audio examples</h2>
+      <p class="lead">Real replies from the project’s Kokoro-82M ONNX pipeline (<code>t3-chan-tts</code>) using anime presets.</p>
+      <div class="audio-grid">
+        <article class="audio-card">
+          <div class="meta"><span class="voice">anime</span><span>EN</span></div>
+          <p class="line">“Hi! I'm t3-chan — your local voice assistant for T3 Code.”</p>
+          <audio controls preload="none" src="audio/anime_hello.ogg"></audio>
+        </article>
+        <article class="audio-card">
+          <div class="meta"><span class="voice">anime_kawaii</span><span>EN</span></div>
+          <p class="line">“Got it! Running that for you now.”</p>
+          <audio controls preload="none" src="audio/kawaii_ack.ogg"></audio>
+        </article>
+        <article class="audio-card">
+          <div class="meta"><span class="voice">anime_soft</span><span>EN</span></div>
+          <p class="line">“Done. The patch is ready to review.”</p>
+          <audio controls preload="none" src="audio/soft_done.ogg"></audio>
+        </article>
+        <article class="audio-card">
+          <div class="meta"><span class="voice">anime_fr</span><span>FR</span></div>
+          <p class="line">“Bonjour ! Je suis prête à t'aider.”</p>
+          <audio controls preload="none" src="audio/fr_bonjour.ogg"></audio>
+        </article>
+      </div>
+    </section>
+
+    <section id="bench">
+      <h2>Benchmarks</h2>
+      <p class="lead">Numbers we actually measured — not vendor claims.</p>
+      <p class="bench-meta">
+        Host: Linux 6.12.115+ x86_64 · Intel Xeon, 8 cores @ 2400 MHz · 15 GiB RAM · 2026-12-15
+      </p>
+      <table class="bench">
+        <thead>
+          <tr><th>Metric</th><th>Result</th><th>How measured</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Pilot mouse dispatch</td>
+            <td>mean 0.0019 ms · median 0.0012 ms</td>
+            <td><code>t3-chan-control --dry-run benchmark --iterations 50</code></td>
+          </tr>
+          <tr>
+            <td>Screenshot capture</td>
+            <td>153–262 ms</td>
+            <td>Pilot <code>screenshot</code> via <code>grim</code> on 1920×1200 Sway</td>
+          </tr>
+          <tr>
+            <td><code>wl-copy</code> paste path</td>
+            <td>median 0.96 ms · detach 0.22 ms</td>
+            <td><code>wl-copy</code> under Sway, 40 runs</td>
+          </tr>
+          <tr>
+            <td>STT (whisper <code>base</code>)</td>
+            <td>913 ms on 4.29 s audio</td>
+            <td><code>whisper-cli</code> on a Kokoro sample WAV (load 198 ms, encode 403 ms)</td>
+          </tr>
+          <tr>
+            <td>TTS synth (warm)</td>
+            <td>0.709 s / 3.71 s → RTF 0.191</td>
+            <td><code>kokoro-onnx</code> after warm-up (<code>af_jessica</code>, speed 1.1)</td>
+          </tr>
+          <tr>
+            <td>TTS pipeline e2e</td>
+            <td>2.64 s / 4.29 s → RTF 0.616</td>
+            <td><code>t3-chan-tts --voice anime</code> (includes process/model load)</td>
+          </tr>
+          <tr>
+            <td>TTS time-to-first-audio</td>
+            <td>≈0.71 s after warm model</td>
+            <td>Full-sentence synth before <code>pw-play</code></td>
+          </tr>
+        </tbody>
+      </table>
     </section>
 
     <section id="install">
