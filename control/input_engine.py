@@ -379,7 +379,14 @@ class InputEngine:
         wl_copy = shutil.which("wl-copy")
         if not wl_copy or not self._kbd:
             return False
-        res = subprocess.run([wl_copy, "--", text], capture_output=True, timeout=2, check=False)
+        res = subprocess.run(
+            [wl_copy, "--", text],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+            check=False,
+        )
         if res.returncode != 0:
             return False
         time.sleep(0.008)
