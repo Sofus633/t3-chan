@@ -960,22 +960,37 @@ stop_and_transcribe() {
     local clip="${1:-}"
     [[ -n $clip && -s $clip ]] || { log "empty recording"; rm -f "${clip:-}"; return 1; }
 
-    local duration
-    duration=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$clip" 2>/dev/null || true)
-    if [[ -z $duration ]] || ! [[ $duration =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+    local wav_info duration mean_db
+    wav_info=$(python3 - "$clip" <<'EOF' 2>/dev/null || true
+import math, struct, sys, wave
+try:
+    with wave.open(sys.argv[1], "rb") as wf:
+        n = wf.getnframes()
+        sr = wf.getframerate() or 16000
+        dur = n / float(sr)
+        raw = wf.readframes(n)
+    if not raw or n <= 0:
+        sys.exit(1)
+    count = len(raw) // 2
+    samples = struct.unpack(f"<{count}h", raw[: count * 2])
+    rms = math.sqrt(sum(s * s for s in samples) / float(count)) / 32768.0
+    db = 20.0 * math.log10(max(rms, 1e-9))
+    print(f"{dur:.3f} {db:.1f}")
+except Exception:
+    sys.exit(1)
+EOF
+)
+    read -r duration mean_db <<<"${wav_info:-}"
+    if [[ -z ${duration:-} ]] || ! [[ $duration =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
         rm -f "$clip"; log "unreadable audio (press longer)"; avatar_schedule_hide 1; return 1
     fi
-    log "stopped: ${duration}s audio"
+    log "stopped: ${duration}s audio (mean ${mean_db:-?} dB)"
 
     if awk "BEGIN{exit !($duration < 0.35)}"; then
         rm -f "$clip"; log "too short"; avatar_schedule_hide 1; return 1
     fi
 
-    local mean_db
-    mean_db=$(ffmpeg -hide_banner -i "$clip" -af volumedetect -f null /dev/null 2>&1 \
-              | sed -n 's/.*mean_volume: \(-\?[0-9.]*\) dB/\1/p')
-    log "mean level: ${mean_db:-?} dB"
-    if [[ -n $mean_db ]] && [[ $mean_db =~ ^-?[0-9.]+$ ]] \
+    if [[ -n ${mean_db:-} ]] && [[ $mean_db =~ ^-?[0-9.]+$ ]] \
        && awk "BEGIN{exit !($mean_db < -45)}"; then
         rm -f "$clip"; log "too quiet (${mean_db} dB)"; notify "Too quiet — nothing heard"; avatar_schedule_hide 1; return 1
     fi
@@ -995,7 +1010,13 @@ stop_and_transcribe() {
         vad_args=(--vad -vm "$WHISPER_VAD_MODEL")
     fi
 
-    local fast_args=(-t "$WHISPER_THREADS" -bo 1 -bs 1 -ac "$WHISPER_AUDIO_CTX")
+    # Dynamic audio context sizing: avoids encoding 30s of padding on short 2-5s commands
+    local audio_ctx="${WHISPER_AUDIO_CTX:-0}"
+    if [[ $audio_ctx -le 0 ]]; then
+        audio_ctx=$(awk -v d="$duration" 'BEGIN{c=int((d+1.5)*50); c=int((c+63)/64)*64; if(c<256)c=256; if(c>=1400)c=0; print c}')
+    fi
+
+    local fast_args=(-t "$WHISPER_THREADS" -bo 1 -bs 1 -ac "$audio_ctx")
     local text
     exec 9>"$LOCK_FILE"
     flock 9

@@ -20,7 +20,7 @@ PTT_DEVICE=""
 PTT_KEYCODE=275
 PTT_KEYNAME="BTN_SIDE (Thumb Back)"
 # Contact bounce tolerance on button release (milliseconds).
-PTT_DEBOUNCE_MS=250
+PTT_DEBOUNCE_MS=100
 
 # ── T3 Code Target ──────────────────────────────────────────────────────────
 # Default project directory or T3 project ID when starting a new voice thread.
@@ -31,7 +31,7 @@ T3_MODEL=""
 # Append a concise voice-mode instruction on the first message of a new voice thread.
 VOICE_HINT=1
 # If the active voice thread is busy, route new speech to a parallel sub-agent (1) or queue (0).
-BUSY_DEFAULT_SUBAGENT=0
+BUSY_DEFAULT_SUBAGENT=1
 
 # ── Speech-to-Text (whisper.cpp) ────────────────────────────────────────────
 # Directory containing whisper.cpp (or set WHISPER_CLI directly to any whisper-cli binary).
