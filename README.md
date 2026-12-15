@@ -108,7 +108,7 @@ Interactive players live on the [GitHub Pages landing](https://sofus633.github.i
 
 ## Benchmarks
 
-Measured on this machine (not marketing numbers):
+Measured on our machine (not marketing numbers):
 
 | | |
 |---|---|
