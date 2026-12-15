@@ -381,11 +381,13 @@ class InputEngine:
             raise AbortedByUser("Aborted before typing")
         if self.dry_run:
             return
-        # If any char is non-ASCII/unmapped, fall back to wtype on Wayland
-        if any(ch not in CHAR_MAP for ch in text):
-            wtype = shutil.which("wtype")
-            if wtype:
-                subprocess.run([wtype, "--", text], check=False, timeout=5)
+        # Prefer Wayland `wtype` when available: it uses a layout-independent virtual
+        # keyboard keymap, so non-QWERTY layouts (AZERTY, QWERTZ, Dvorak) and Unicode
+        # characters never get scrambled by the compositor's XKB layout.
+        wtype = shutil.which("wtype")
+        if wtype:
+            res = subprocess.run([wtype, "--", text], capture_output=True, timeout=5, check=False)
+            if res.returncode == 0:
                 return
         if not self._kbd:
             return
