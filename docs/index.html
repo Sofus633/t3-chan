@@ -1,0 +1,396 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>t3-chan — Local voice assistant for T3 Code</title>
+  <meta name="description" content="Push-to-talk, on-device STT/TTS, Wayland speech bubbles, optional Live2D avatar, and Pilot desktop control for T3 Code on Linux." />
+  <meta property="og:title" content="t3-chan" />
+  <meta property="og:description" content="Local voice assistant for T3 Code on Linux" />
+  <meta property="og:image" content="screenshots/hero-desktop.png" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Syne:wght@600;700;800&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg: #0e1018;
+      --bg-elev: #161a26;
+      --ink: #e8ecf4;
+      --muted: #8b93a7;
+      --line: #2a3144;
+      --cyan: #6ec8ff;
+      --pink: #ff7eb6;
+      --ok: #3dd68c;
+      --max: 1080px;
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      font-family: "IBM Plex Mono", ui-monospace, monospace;
+      background:
+        radial-gradient(1200px 600px at 10% -10%, rgba(110, 200, 255, 0.12), transparent 55%),
+        radial-gradient(900px 500px at 90% 0%, rgba(255, 126, 182, 0.10), transparent 50%),
+        linear-gradient(180deg, #0b0d14 0%, var(--bg) 40%, #0a0c12 100%);
+      color: var(--ink);
+      line-height: 1.55;
+      min-height: 100vh;
+    }
+
+    a { color: var(--cyan); text-decoration: none; }
+    a:hover { text-decoration: underline; text-underline-offset: 3px; }
+
+    .wrap { width: min(var(--max), calc(100% - 2.5rem)); margin: 0 auto; }
+
+    header.top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 1.25rem 0;
+      border-bottom: 1px solid transparent;
+    }
+    .brand {
+      font-family: Syne, system-ui, sans-serif;
+      font-weight: 800;
+      font-size: 1.15rem;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+    }
+    .brand span { color: var(--pink); }
+    nav { display: flex; gap: 1.1rem; font-size: 0.85rem; }
+    nav a { color: var(--muted); }
+    nav a:hover { color: var(--ink); }
+
+    .hero {
+      padding: 3.5rem 0 2.5rem;
+      display: grid;
+      gap: 1.75rem;
+      justify-items: start;
+    }
+    .hero h1 {
+      font-family: Syne, system-ui, sans-serif;
+      font-weight: 800;
+      font-size: clamp(2.4rem, 6vw, 4.2rem);
+      line-height: 0.98;
+      letter-spacing: -0.04em;
+      margin: 0;
+      max-width: 14ch;
+    }
+    .hero h1 em {
+      font-style: normal;
+      background: linear-gradient(105deg, var(--cyan), var(--pink));
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+    }
+    .tagline {
+      margin: 0;
+      max-width: 42rem;
+      color: var(--muted);
+      font-size: 1rem;
+    }
+    .cta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+      margin-top: 0.25rem;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+      padding: 0.7rem 1.05rem;
+      border-radius: 0.55rem;
+      font-weight: 600;
+      font-size: 0.9rem;
+      border: 1px solid var(--line);
+      transition: transform 0.18s ease, border-color 0.18s ease, background 0.18s ease;
+    }
+    .btn:hover { transform: translateY(-1px); text-decoration: none; }
+    .btn-primary {
+      background: linear-gradient(135deg, #2a6f9a, #8a3d6a);
+      border-color: transparent;
+      color: white;
+    }
+    .btn-ghost { background: rgba(255,255,255,0.03); color: var(--ink); }
+    .btn-ghost:hover { border-color: var(--cyan); }
+
+    .hero-shot {
+      width: 100%;
+      margin-top: 0.5rem;
+      border: 1px solid var(--line);
+      border-radius: 0.85rem;
+      overflow: hidden;
+      background: #1e1e2e;
+      box-shadow: 0 30px 80px rgba(0,0,0,0.45);
+      animation: rise 0.8s ease both;
+    }
+    .hero-shot img { display: block; width: 100%; height: auto; }
+
+    @keyframes rise {
+      from { opacity: 0; transform: translateY(12px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    section { padding: 3rem 0; }
+    section h2 {
+      font-family: Syne, system-ui, sans-serif;
+      font-size: clamp(1.5rem, 3vw, 2rem);
+      letter-spacing: -0.03em;
+      margin: 0 0 0.5rem;
+    }
+    section .lead { color: var(--muted); margin: 0 0 1.5rem; max-width: 40rem; }
+
+    .features {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 0.9rem;
+    }
+    .feat {
+      padding: 1rem 1.05rem;
+      border: 1px solid var(--line);
+      border-radius: 0.7rem;
+      background: rgba(22, 26, 38, 0.7);
+      transition: border-color 0.2s ease;
+    }
+    .feat:hover { border-color: rgba(110, 200, 255, 0.45); }
+    .feat strong {
+      display: block;
+      color: var(--cyan);
+      font-size: 0.82rem;
+      margin-bottom: 0.35rem;
+      letter-spacing: 0.02em;
+    }
+    .feat p { margin: 0; color: var(--muted); font-size: 0.86rem; }
+
+    .gallery {
+      display: grid;
+      grid-template-columns: repeat(12, 1fr);
+      gap: 0.85rem;
+    }
+    .gallery figure {
+      margin: 0;
+      border: 1px solid var(--line);
+      border-radius: 0.7rem;
+      overflow: hidden;
+      background: var(--bg-elev);
+      grid-column: span 6;
+    }
+    .gallery figure.wide { grid-column: span 12; }
+    .gallery figure.third { grid-column: span 4; }
+    .gallery img { display: block; width: 100%; height: auto; }
+    .gallery figcaption {
+      padding: 0.55rem 0.75rem;
+      font-size: 0.75rem;
+      color: var(--muted);
+      border-top: 1px solid var(--line);
+    }
+
+    .install {
+      border: 1px solid var(--line);
+      border-radius: 0.85rem;
+      background: #0a0c12;
+      overflow: hidden;
+    }
+    .install pre {
+      margin: 0;
+      padding: 1.15rem 1.25rem;
+      overflow-x: auto;
+      font-size: 0.88rem;
+      color: #d7deea;
+    }
+    .install .bar {
+      display: flex;
+      gap: 0.35rem;
+      padding: 0.65rem 0.9rem;
+      border-bottom: 1px solid var(--line);
+      background: var(--bg-elev);
+    }
+    .dot { width: 0.55rem; height: 0.55rem; border-radius: 50%; background: #444; }
+    .dot:nth-child(1) { background: #ff5f57; }
+    .dot:nth-child(2) { background: #febc2e; }
+    .dot:nth-child(3) { background: #28c840; }
+    .prompt { color: var(--cyan); }
+    .comment { color: #5c657a; }
+
+    .stack {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.45rem;
+    }
+    .chip {
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      padding: 0.28rem 0.7rem;
+      font-size: 0.78rem;
+      color: var(--muted);
+      background: rgba(255,255,255,0.02);
+    }
+
+    footer {
+      padding: 2.5rem 0 3rem;
+      border-top: 1px solid var(--line);
+      color: var(--muted);
+      font-size: 0.82rem;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.75rem 1.5rem;
+      justify-content: space-between;
+    }
+
+    @media (max-width: 720px) {
+      .gallery figure,
+      .gallery figure.third { grid-column: span 12; }
+      nav { display: none; }
+      .hero { padding-top: 2.25rem; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="top">
+      <a class="brand" href="./">t3<span>-chan</span></a>
+      <nav>
+        <a href="#features">Features</a>
+        <a href="#shots">Screenshots</a>
+        <a href="#install">Install</a>
+        <a href="https://github.com/Sofus633/t3-chan">GitHub</a>
+      </nav>
+    </header>
+
+    <section class="hero">
+      <h1>Voice for <em>T3 Code</em> on Linux</h1>
+      <p class="tagline">
+        Push-to-talk daemon, local whisper.cpp STT, Kokoro-82M neural TTS,
+        Wayland speech bubbles, optional Live2D avatar, and Pilot ultra-low-latency desktop control.
+      </p>
+      <div class="cta">
+        <a class="btn btn-primary" href="https://github.com/Sofus633/t3-chan">View on GitHub</a>
+        <a class="btn btn-ghost" href="https://github.com/Sofus633/t3-chan#quick-install">Install guide</a>
+      </div>
+      <figure class="hero-shot">
+        <img src="screenshots/hero-desktop.png" alt="t3-chan Wayland speech bubble over a dark desktop" width="1920" height="1200" />
+      </figure>
+    </section>
+
+    <section id="features">
+      <h2>What you get</h2>
+      <p class="lead">Everything runs locally where it can — no cloud required for STT/TTS. Bridge into your active T3 Code thread with your voice.</p>
+      <div class="features">
+        <article class="feat">
+          <strong>Push-to-talk</strong>
+          <p>evdev mouse/key daemon with debounce and interactive probe.</p>
+        </article>
+        <article class="feat">
+          <strong>Local STT + TTS</strong>
+          <p>whisper.cpp transcription and Kokoro-82M ONNX speech, EN/FR ready.</p>
+        </article>
+        <article class="feat">
+          <strong>Wayland bubble</strong>
+          <p>Native layer-shell captions that follow your avatar and idle at 0% CPU.</p>
+        </article>
+        <article class="feat">
+          <strong>Pilot control</strong>
+          <p>Hot /dev/uinput daemon, multi-monitor mapping, ESC panic, vision loop.</p>
+        </article>
+        <article class="feat">
+          <strong>Live2D optional</strong>
+          <p>Waifuland Cubism overlay with lip-sync — or voice-only with --no-avatar.</p>
+        </article>
+        <article class="feat">
+          <strong>Agent-friendly install</strong>
+          <p>Deterministic AGENT_INSTALL.md for Arch, Debian, Fedora, openSUSE, NixOS.</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="shots">
+      <h2>Real screenshots</h2>
+      <p class="lead">Captured from a live install — CLI, speech bubble, TTS sample, and Pilot grid. No mockups.</p>
+      <div class="gallery">
+        <figure class="third">
+          <img src="screenshots/speech-bubble.png" alt="Conversation speech bubbles" width="565" height="276" />
+          <figcaption>Wayland speech bubble — user + T3-chan captions</figcaption>
+        </figure>
+        <figure class="third">
+          <img src="screenshots/listening.png" alt="Listening state bubble" width="255" height="172" />
+          <figcaption>Listening state while PTT is held</figcaption>
+        </figure>
+        <figure class="third">
+          <img src="screenshots/control-grid.jpg" alt="Pilot screenshot with coordinate grid" width="1280" height="800" />
+          <figcaption>Pilot <code>screenshot --grid</code> (0…1000 coords)</figcaption>
+        </figure>
+        <figure>
+          <img src="screenshots/help.png" alt="t3-chan help" width="904" height="718" />
+          <figcaption><code>t3-chan --help</code></figcaption>
+        </figure>
+        <figure>
+          <img src="screenshots/doctor.png" alt="t3-chan-doctor" width="904" height="676" />
+          <figcaption><code>t3-chan-doctor</code> dependency check</figcaption>
+        </figure>
+        <figure>
+          <img src="screenshots/voice-list.png" alt="Voice list" width="904" height="844" />
+          <figcaption>Anime presets + Kokoro voices</figcaption>
+        </figure>
+        <figure>
+          <img src="screenshots/control.png" alt="Pilot benchmark" width="859" height="886" />
+          <figcaption>Pilot status + dry-run benchmark</figcaption>
+        </figure>
+        <figure class="wide">
+          <img src="screenshots/tts-waveform.png" alt="Kokoro TTS waveform" width="1400" height="320" />
+          <figcaption>Real Kokoro-82M ONNX waveform from <code>t3-chan say</code></figcaption>
+        </figure>
+        <figure class="wide">
+          <img src="screenshots/install.png" alt="Installer dry-run" width="904" height="802" />
+          <figcaption><code>./install.sh --dry-run</code></figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section id="install">
+      <h2>Install</h2>
+      <p class="lead">One script. Voice-only or full Live2D. Works great when an AI agent follows <a href="https://github.com/Sofus633/t3-chan/blob/main/AGENT_INSTALL.md">AGENT_INSTALL.md</a>.</p>
+      <div class="install">
+        <div class="bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span></div>
+        <pre><span class="prompt">$</span> git clone https://github.com/Sofus633/t3-chan.git
+<span class="prompt">$</span> cd t3-chan
+<span class="prompt">$</span> ./install.sh
+<span class="comment"># voice-only: ./install.sh --no-avatar</span>
+<span class="prompt">$</span> t3-chan-doctor && t3-chan probe && t3-chan status</pre>
+      </div>
+      <p style="margin-top:1.25rem;color:var(--muted);font-size:0.9rem;">
+        Requires the <a href="https://t3.codes">T3 Code</a> CLI on your PATH (or set <code>T3CODE_CLI_PATH</code>).
+        Add yourself to the <code>input</code> group for push-to-talk.
+      </p>
+    </section>
+
+    <section>
+      <h2>Tech stack</h2>
+      <div class="stack">
+        <span class="chip">Bash</span>
+        <span class="chip">Python 3</span>
+        <span class="chip">C / Wayland</span>
+        <span class="chip">whisper.cpp</span>
+        <span class="chip">Kokoro-82M ONNX</span>
+        <span class="chip">PipeWire</span>
+        <span class="chip">Cairo / Pango</span>
+        <span class="chip">evdev / uinput</span>
+        <span class="chip">systemd user units</span>
+        <span class="chip">MIT license</span>
+      </div>
+    </section>
+
+    <footer>
+      <div>t3-chan · MIT · © 2026 Sofus633</div>
+      <div>
+        <a href="https://github.com/Sofus633/t3-chan">Repository</a>
+        ·
+        <a href="https://github.com/Sofus633/t3-chan/blob/main/README.md">Full README</a>
+        ·
+        <a href="https://github.com/Sofus633/t3-chan/issues">Issues</a>
+      </div>
+    </footer>
+  </div>
+</body>
+</html>
