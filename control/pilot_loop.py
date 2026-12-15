@@ -159,11 +159,19 @@ class GeminiVisionBackend(VisionBackend):
 class T3CLIVisionBackend(VisionBackend):
     """Bridge through local T3 Code CLI (zero extra API keys needed)."""
 
-    def __init__(self, project: str | None = None, t3_bin: str | None = None):
+    def __init__(
+        self,
+        project: str | None = None,
+        t3_bin: str | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+    ):
         self.project = project or os.getcwd()
         self.t3_bin = t3_bin or os.environ.get("T3CODE_CLI_PATH") or os.path.expanduser("~/.t3/bin/t3")
         if not os.path.exists(self.t3_bin):
             self.t3_bin = shutil.which("t3") or ""
+        self.provider = provider if provider is not None else os.environ.get("T3_CHAN_T3_PROVIDER", "")
+        self.model = model if model is not None else os.environ.get("T3_CHAN_T3_MODEL", "")
 
     def plan(self, goal: str, frame: Frame | None, history: list[dict], window_info: dict) -> dict:
         if not self.t3_bin:
@@ -182,8 +190,12 @@ class T3CLIVisionBackend(VisionBackend):
                 f"Recent steps: {json.dumps(history[-4:])}\n"
                 "Output ONLY the JSON object."
             )
+            cmd = [self.t3_bin, "thread", "start", self.project]
+            if self.provider and self.model:
+                cmd.extend(["--provider", self.provider, "--model", self.model])
+            cmd.extend(["--wait", "--json", "-"])
             res = subprocess.run(
-                [self.t3_bin, "thread", "start", self.project, "--wait", "--json", "-"],
+                cmd,
                 input=prompt,
                 capture_output=True,
                 text=True,
