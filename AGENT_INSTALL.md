@@ -152,7 +152,8 @@ Expected results:
 - `t3-chan-doctor` exits `0` with `0 failures`.
 - `t3-chan control status` prints monitor geometry and daemon status (and `t3-chan control screenshot` captures the focused monitor).
 - `t3-chan say ...` plays audible speech through PipeWire (and shows the avatar + speech bubble if enabled).
-- Vision backends for `t3-chan control run` can be configured in `~/.config/t3-chan/config` (`T3_CHAN_VISION_BACKEND`: `auto`, `openai`, `gemini`, `t3`, or `mock`; `T3_CHAN_VISION_URL`, `T3_CHAN_VISION_MODEL`).
+- Vision backends for `t3-chan control run` can be configured in `~/.config/t3-chan/config` (`T3_CHAN_VISION_BACKEND`: `auto`, `local`, `http`, `ollama`, `stream`, or `t3`; `T3_CHAN_VISION_URL`, `T3_CHAN_VISION_MODEL`).
+- Accessibility Type-to-Talk can be bound via `t3-chan probe --type` or `TYPE_COMBO="super+shift+t"` in `~/.config/t3-chan/config` (or by binding `t3-chan type` in the compositor).
 - Finally, tell the user to run `t3-chan probe` in their terminal and press their desired push-to-talk mouse button or key, then restart the daemon with:
   ```bash
   systemctl --user restart t3-chan-ptt

@@ -44,7 +44,8 @@ Hold a mouse button (or key), speak in English or French, and `t3-chan` transcri
 - **Wayland speech bubble**: native C `wlr-layer-shell` overlay with listening / user / bot captions
 - **Optional Live2D avatar**: Waifuland Cubism overlay with lip-sync and auto-hide (0% idle GPU when hidden)
 - **T3 Code bridge**: send / queue / nested sub-agent / new session voice commands
-- **Pilot desktop control**: persistent `/dev/uinput` daemon, multi-monitor mapping, physical takeover + `ESC` panic, vision Observe→Plan→Act loop
+- **Accessibility Type-to-Talk** (`t3-chan type`): press a global keybind (via `t3-chan probe --type` or your compositor) to open a quick typing overlay (`fuzzel` / `wofi` / `rofi` / `zenity` / GTK) with phrase history and `say:` AAC speak-aloud support — full feature parity without a microphone
+- **Pilot desktop control**: persistent `/dev/uinput` daemon, multi-monitor mapping, physical takeover + `ESC` panic, Excalidraw-style on-screen draw overlay (`t3-chan-draw`), and local-first / streaming vision Observe→Plan→Act loop
 - **One-shot installer**: Arch, Debian/Ubuntu, Fedora, openSUSE, NixOS; compositor tips for Niri, Hyprland, Sway, KDE, GNOME, X11
 
 ### Spoken voice prefixes
@@ -170,7 +171,8 @@ Paste this into T3 Code, Claude Code, Codex, Cursor, etc.:
 
 ```bash
 t3-chan status
-t3-chan probe
+t3-chan probe [--type]
+t3-chan type [--speak-only]
 t3-chan send "Summarize git status"
 t3-chan subagent "Audit tests"
 t3-chan new [project] [message]
@@ -178,9 +180,21 @@ t3-chan set <thread_id>
 t3-chan say "Hello from Kokoro!"
 t3-chan voice list | set | pick
 t3-chan avatar show|hide|auto-hide|always-on|model <name>
-t3-chan control status|move|click|run|stop|benchmark|…
+t3-chan control status|move|click|draw|run|stop|benchmark|…
 t3-chan stop-tts
 ```
+
+### Accessibility (Type-to-Talk)
+
+For users who cannot speak, don't have a microphone, or are in a quiet environment:
+
+```bash
+t3-chan probe --type                   # bind a global key / combo (e.g. Super+Shift+T or F9)
+t3-chan type                           # open the on-screen typing prompt directly
+t3-chan type --speak-only              # AAC mode: speak typed text aloud via Kokoro TTS
+```
+
+Prefixing any typed message with `say: ...` or `speak: ...` speaks it aloud immediately; all voice prefixes (`New session`, `Sub-agent`, `Queue`, `Pilot`, `Stop control`) work identically when typed. You can also bind `t3-chan type` in your compositor (see [docs/COMPOSITORS.md](docs/COMPOSITORS.md)).
 
 ### Pilot desktop control
 
@@ -188,13 +202,18 @@ t3-chan stop-tts
 t3-chan control status
 t3-chan control move 500 500 --space norm1000 --smooth
 t3-chan control click 500 320 --space norm1000
+t3-chan control draw curved-arrow 250 200 500 320 --color rose --label "Click here" --panel
+t3-chan control draw image /path/to/diagram.png 650 120 --w 280
+t3-chan control draw clear
 t3-chan control screenshot --grid --out /tmp/screen.jpg
 t3-chan control run "Open settings and enable dark mode"
 t3-chan control stop
-t3-chan control benchmark --iterations 50
+t3-chan control benchmark --mode input --iterations 50   # input tool dispatch only (excludes LLM thinking)
+t3-chan control benchmark --mode capture                 # capture width/quality/PSNR sweep
+t3-chan control benchmark --mode vision                  # single-shot vs stream ring-buffer + backend probes
 ```
 
-Vision backends for `control run`: `openai` (or any OpenAI-compatible URL via `T3_CHAN_VISION_URL`), `gemini`, `t3` (local T3 CLI), `mock`.
+Vision backends for `control run` (local-first, external-capable): `auto` (detects local Ollama / llama-server / vLLM first, then `T3_CHAN_VISION_URL`, then `t3`), `local`, `http` (any local or external chat-completions URL via `T3_CHAN_VISION_URL`), `ollama` (native `/api/chat`), `stream` (live background frame ring-buffer / video clip for video-capable vision models), and `t3` (global T3 Code CLI with warm thread reuse).
 
 ---
 
@@ -223,7 +242,8 @@ Compositor keybind tips (swallow mouse thumb buttons): [docs/COMPOSITORS.md](doc
 | `t3-chan-ptt` | `bin/t3-chan-ptt` | `evdev` push-to-talk daemon + `--probe` |
 | `t3-chan-tts` | `bin/t3-chan-tts` | Kokoro-82M ONNX TTS, `pw-play`, lip-sync, word-synced captions |
 | `t3-chan-bubble` | `bubble/t3-chan-bubble.c` | Wayland layer-shell speech bubble (Cairo/Pango) |
-| `t3-chan-control` | `bin/t3-chan-control` + `control/` | Pilot `/dev/uinput` daemon, capture, vision loop |
+| `t3-chan-draw` | `draw/t3-chan-draw.c` | Wayland layer-shell click-through Excalidraw-style draw overlay |
+| `t3-chan-control` | `bin/t3-chan-control` + `control/` | Pilot `/dev/uinput` daemon, draw overlay, capture, vision loop |
 | Waifuland | `~/.local/share/t3-chan/waifuland` | Optional Live2D Cubism overlay (downloaded at install) |
 
 ### Tech stack
@@ -250,7 +270,7 @@ Benchmarks on our test machine:
 
 | Metric | Result | How measured |
 |---|---|---|
-| Pilot mouse dispatch | mean **0.0019 ms**, median **0.0012 ms** (n=50) | `t3-chan-control --dry-run benchmark --iterations 50` |
+| Pilot input dispatch *(tool only — excludes LLM thinking)* | mean **0.0019 ms**, median **0.0012 ms** (n=50) | `t3-chan-control --dry-run benchmark --mode input --iterations 50` |
 | Screenshot capture | **153–262 ms** | Pilot `screenshot` via `grim` on 1920×1200 Sway output |
 | `wl-copy` paste path | median **0.96 ms** (wait); detach spawn **0.22 ms** | `wl-copy` under Sway, 40 runs, ~70-char Unicode string |
 | STT (whisper.cpp `base`) | **913 ms** total (load 198 ms, encode 403 ms) on **4.29 s** audio | `whisper-cli -m ggml-base.bin -f` Kokoro sample WAV |

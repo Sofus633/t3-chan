@@ -15,6 +15,7 @@ import time
 from dataclasses import dataclass, field
 
 from .display import DesktopGeometry, detect_geometry
+from .draw_overlay import DrawOverlay
 
 try:
     from evdev import AbsInfo, UInput, ecodes
@@ -137,6 +138,7 @@ class InputEngine:
         self._held_keys: set[int] = set()
         self._last_ux: int = ABS_MAX // 2
         self._last_uy: int = ABS_MAX // 2
+        self._draw: DrawOverlay | None = None
         self.history: list[ActionRecord] = []
 
         if not self.dry_run:
@@ -164,11 +166,60 @@ class InputEngine:
 
     def refresh_geometry(self) -> DesktopGeometry:
         self.geometry = detect_geometry()
+        if self._draw is not None:
+            self._draw.geometry = self.geometry
         return self.geometry
+
+    @property
+    def draw_overlay(self) -> DrawOverlay:
+        if self._draw is None:
+            self._draw = DrawOverlay(geometry=self.geometry, dry_run=self.dry_run)
+        return self._draw
+
+    def draw_scheme(
+        self,
+        elements: list[dict] | None = None,
+        *,
+        action: str = "add",
+        clear: bool = False,
+        style: str | None = None,
+        panel: bool | None = None,
+        coord_space: str = "norm1000",
+        ttl_ms: float | None = None,
+        element_id: str | None = None,
+        save_path: str | None = None,
+    ) -> dict:
+        """Excalidraw-style screen annotation overlay (lines, premade arrows, shapes, text, images)."""
+        overlay = self.draw_overlay
+        act = str(action or "add").lower().strip()
+        if act == "clear":
+            return overlay.clear()
+        if act == "undo":
+            return overlay.undo()
+        if act == "redo":
+            return overlay.redo()
+        if act == "hide":
+            return overlay.hide()
+        if act == "show":
+            return overlay.show()
+        if act == "remove" and element_id is not None:
+            return overlay.remove(element_id)
+        return overlay.draw_scheme(
+            elements=elements,
+            clear=clear,
+            style=style,
+            panel=panel,
+            coord_space=coord_space,
+            ttl_ms=ttl_ms,
+            save_path=save_path,
+        )
 
     def close(self) -> None:
         with self._lock:
             self._release_all_locked()
+            if self._draw is not None:
+                self._draw.close()
+                self._draw = None
             if self._pointer is not None:
                 try:
                     self._pointer.close()
@@ -523,6 +574,25 @@ class InputEngine:
                     if abort_event and abort_event.is_set():
                         raise AbortedByUser("Aborted during wait")
                     time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
+            elif op in ("draw", "draw_scheme"):
+                elements = act.get("elements")
+                if elements is None and "type" in act:
+                    # Shorthand single-element draw action
+                    el = {k: v for k, v in act.items() if k not in ("op", "action", "clear", "style", "panel", "ttl_ms", "save_path")}
+                    elements = [el]
+                self.draw_scheme(
+                    elements=elements,
+                    action=str(act.get("action", "add")),
+                    clear=bool(act.get("clear", False)),
+                    style=act.get("style"),
+                    panel=act.get("panel"),
+                    coord_space=str(act.get("coord_space", "norm1000")),
+                    ttl_ms=float(act["ttl_ms"]) if act.get("ttl_ms") is not None else None,
+                    element_id=act.get("element_id"),
+                    save_path=act.get("save_path"),
+                )
+            elif op == "draw_clear":
+                self.draw_scheme(action="clear")
             else:
                 raise ValueError(f"Unsupported desktop action op: '{op}'")
 

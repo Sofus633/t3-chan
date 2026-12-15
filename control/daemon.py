@@ -18,7 +18,7 @@ from . import __version__
 from .display import get_focused_window_info
 from .input_engine import AbortedByUser, InputEngine
 from .takeover import TakeoverMonitor
-from .vision import capture_frame
+from .vision import DEFAULT_JPEG_QUALITY, DEFAULT_MAX_WIDTH, capture_frame
 
 DEFAULT_SOCK = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "t3-chan-control.sock")
 BUBBLE_SOCK = os.environ.get(
@@ -132,8 +132,8 @@ class ControlDaemon:
         if op == "screenshot":
             try:
                 frame = capture_frame(
-                    max_width=int(req.get("max_width", 1280)),
-                    jpeg_quality=int(req.get("quality", 72)),
+                    max_width=int(req.get("max_width", DEFAULT_MAX_WIDTH)),
+                    jpeg_quality=int(req.get("quality", DEFAULT_JPEG_QUALITY)),
                     show_pointer=bool(req.get("show_pointer", True)),
                     draw_grid=bool(req.get("grid", False)),
                     save_path=req.get("save_path"),
@@ -155,6 +155,34 @@ class ControlDaemon:
             except Exception as e:
                 return {"ok": False, "error": str(e)}
 
+        if op in ("draw", "draw_scheme"):
+            try:
+                elements = req.get("elements")
+                if elements is None and "type" in req:
+                    elements = [{
+                        k: v for k, v in req.items()
+                        if k not in ("op", "action", "clear", "style", "panel", "ttl_ms", "element_id", "save_path")
+                    }]
+                return self.engine.draw_scheme(
+                    elements=elements,
+                    action=str(req.get("action", "add")),
+                    clear=bool(req.get("clear", False)),
+                    style=req.get("style"),
+                    panel=req.get("panel"),
+                    coord_space=str(req.get("coord_space", "norm1000")),
+                    ttl_ms=float(req["ttl_ms"]) if req.get("ttl_ms") is not None else None,
+                    element_id=req.get("element_id"),
+                    save_path=req.get("save_path"),
+                )
+            except Exception as e:
+                return {"ok": False, "error": str(e)}
+
+        if op == "draw_clear":
+            try:
+                return self.engine.draw_scheme(action="clear")
+            except Exception as e:
+                return {"ok": False, "error": str(e)}
+
         if op == "benchmark":
             iters = max(5, min(200, int(req.get("iterations", 50))))
             samples: list[float] = []
@@ -164,6 +192,11 @@ class ControlDaemon:
                 samples.append((time.perf_counter() - t0) * 1000.0)
             return {
                 "ok": True,
+                "scope": "input_dispatch_only",
+                "note": (
+                    "Benchmarks local input tool dispatch only (/dev/uinput kernel event injection); "
+                    "does NOT include LLM thinking/planning before the tool is called, screen capture, or IPC round-trip."
+                ),
                 "iterations": iters,
                 "dry_run": self.dry_run,
                 "mean_ms": round(statistics.mean(samples), 4),

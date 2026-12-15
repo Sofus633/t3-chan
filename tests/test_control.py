@@ -18,10 +18,62 @@ if REPO_ROOT not in sys.path:
 
 from control.daemon import ControlClient, ControlDaemon
 from control.display import DesktopGeometry, OutputRect, _build_geometry
+from control.draw_overlay import DrawOverlay, parse_color
 from control.input_engine import ABS_MAX, AbortedByUser, InputEngine
-from control.pilot_loop import MockVisionBackend, extract_json_object, run_pilot_loop
+from control.pilot_loop import (
+    HttpVisionBackend,
+    OllamaVisionBackend,
+    StreamVisionBackend,
+    T3CLIVisionBackend,
+    VisionBackend,
+    extract_json_object,
+    resolve_backend,
+    run_pilot_loop,
+)
 from control.takeover import EV_KEY, EV_REL, KEY_ESC, REL_X, REL_Y, TakeoverMonitor
-from control.vision import HAS_PIL, compute_dhash, draw_norm1000_grid, hamming_distance
+from control.vision import (
+    DEFAULT_JPEG_QUALITY,
+    DEFAULT_MAX_WIDTH,
+    HAS_PIL,
+    Frame,
+    ScreenStream,
+    compute_dhash,
+    draw_norm1000_grid,
+    hamming_distance,
+)
+
+
+class ScriptedVisionBackend(VisionBackend):
+    """Test-only deterministic vision backend (kept out of production control/pilot_loop.py)."""
+
+    name = "scripted-test"
+
+    def __init__(self, script: list[dict] | None = None):
+        self.script = list(script or [
+            {
+                "thought": "Moving pointer to center and clicking",
+                "say": "Clicking center",
+                "done": False,
+                "actions": [
+                    {"op": "move", "x": 500, "y": 500, "coord_space": "norm1000"},
+                    {"op": "click", "x": 500, "y": 500, "coord_space": "norm1000"},
+                ],
+            },
+            {
+                "thought": "Goal complete",
+                "say": "All done",
+                "done": True,
+                "actions": [],
+            },
+        ])
+        self._idx = 0
+
+    def plan(self, goal: str, frame: Frame | None, history: list[dict], window_info: dict) -> dict:
+        if self._idx >= len(self.script):
+            return {"thought": "Finished", "say": "", "done": True, "actions": []}
+        step = self.script[self._idx]
+        self._idx += 1
+        return step
 
 
 class TestDesktopGeometry(unittest.TestCase):
@@ -280,11 +332,29 @@ class TestControlDaemonAndClient(unittest.TestCase):
         st3 = self.client.call({"op": "status"})
         self.assertFalse(st3["takeover_aborted"])
 
-        # benchmark
+        # benchmark (explicitly scoped to input dispatch only, excluding LLM thinking)
         bm = self.client.call({"op": "benchmark", "iterations": 10})
         self.assertTrue(bm["ok"])
+        self.assertEqual(bm["scope"], "input_dispatch_only")
+        self.assertIn("thinking", bm["note"].lower())
         self.assertEqual(bm["iterations"], 10)
         self.assertGreaterEqual(bm["mean_ms"], 0.0)
+
+        # draw & draw_clear over RPC
+        if HAS_PIL:
+            dr = self.client.call({
+                "op": "draw",
+                "style": "excalidraw",
+                "panel": True,
+                "elements": [
+                    {"type": "curved_arrow", "x1": 100, "y1": 100, "x2": 500, "y2": 300, "color": "rose", "label": "Click"},
+                ],
+            })
+            self.assertTrue(dr["ok"])
+            self.assertEqual(dr["elements"], 1)
+            clr = self.client.call({"op": "draw_clear"})
+            self.assertTrue(clr["ok"])
+            self.assertEqual(clr["elements"], 0)
 
         # batch > 100 guard
         too_big = self.client.call({"op": "batch", "actions": [{"op": "wait", "ms": 1}] * 101})
@@ -317,7 +387,7 @@ class TestPilotLoop(unittest.TestCase):
         self.assertEqual(extract_json_object(prose)["thought"], "click")
 
     def test_run_pilot_loop_happy_path(self):
-        backend = MockVisionBackend()
+        backend = ScriptedVisionBackend()
         res = run_pilot_loop(
             goal="Click the center button",
             backend=backend,
@@ -332,7 +402,7 @@ class TestPilotLoop(unittest.TestCase):
         self.assertEqual(res.steps[0]["actions"], 2)
 
     def test_run_pilot_loop_max_steps_limit(self):
-        never_done = MockVisionBackend(
+        never_done = ScriptedVisionBackend(
             script=[
                 {"thought": f"step {i}", "say": "", "done": False, "actions": [{"op": "move", "x": 100 + i, "y": 100, "coord_space": "norm1000"}]}
                 for i in range(10)
@@ -349,6 +419,172 @@ class TestPilotLoop(unittest.TestCase):
         self.assertFalse(res.done)
         self.assertIn("max_steps (3)", res.reason)
         self.assertEqual(len(res.steps), 3)
+
+    def test_http_ollama_and_stream_vision_backends_over_loopback(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        received: list[tuple[str, dict]] = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(n).decode("utf-8"))
+                received.append((self.path, body))
+                if self.path == "/api/chat":
+                    reply = {"message": {"content": json.dumps({"thought": "ollama ok", "done": True, "actions": []})}}
+                else:
+                    reply = {
+                        "choices": [{
+                            "message": {"content": json.dumps({"thought": "http ok", "done": True, "actions": []})}
+                        }]
+                    }
+                raw = json.dumps(reply).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv = HTTPServer(("127.0.0.1", 0), Handler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            f1 = Frame(64, 64, 1920, 1080, b"\xff\xd8\xff\xd9", 0x0000000000000000, 1.0, "test", time.monotonic() - 0.5)
+            f2 = Frame(64, 64, 1920, 1080, b"\xff\xd8\xff\xd9", 0xffffffffffffffff, 1.0, "test", time.monotonic())
+
+            hb = HttpVisionBackend(f"http://127.0.0.1:{port}/v1/chat/completions", model="qwen2.5-vl")
+            try:
+                out = hb.plan("test", f2, [], {"title": "win"})
+                self.assertTrue(out["done"])
+            finally:
+                hb.close()
+
+            ob = OllamaVisionBackend(f"http://127.0.0.1:{port}/api/chat", model="qwen2.5vl:3b")
+            try:
+                out = ob.plan("test", f2, [], {"title": "win"})
+                self.assertTrue(out["done"])
+            finally:
+                ob.close()
+
+            stream = ScreenStream(fps=2.0, buffer_size=4)
+            stream.push_frame(f1)
+            stream.push_frame(f2)
+            sb = StreamVisionBackend(
+                f"http://127.0.0.1:{port}/v1/chat/completions",
+                model="qwen2.5-vl",
+                max_frames=3,
+                stream=stream,
+            )
+            try:
+                out = sb.plan("watch video", f2, [], {"title": "win"})
+                self.assertTrue(out["done"])
+                # Verify both distinct keyframes were sent in the streaming request
+                last_path, last_body = received[-1]
+                self.assertEqual(last_path, "/v1/chat/completions")
+                img_parts = [p for p in last_body["messages"][1]["content"] if p.get("type") == "image_url"]
+                self.assertEqual(len(img_parts), 2)
+            finally:
+                sb.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2.0)
+
+    def test_resolve_backend_rejects_removed_names(self):
+        for removed in ("openai", "gemini", "mock"):
+            with self.assertRaises(ValueError):
+                resolve_backend(removed)
+        self.assertIsInstance(resolve_backend("t3"), T3CLIVisionBackend)
+
+
+@unittest.skipUnless(HAS_PIL, "Pillow (PIL) not installed")
+class TestDrawOverlay(unittest.TestCase):
+    def test_draw_scheme_primitives_arrows_images_panel_and_undo(self):
+        from PIL import Image
+
+        geom = _build_geometry("niri", [OutputRect("DP-1", 0, 0, 800, 600, 1.0, True)])
+        overlay = DrawOverlay(geometry=geom, dry_run=True)
+        with tempfile.TemporaryDirectory() as td:
+            sample_img = os.path.join(td, "badge.png")
+            Image.new("RGBA", (64, 64), (30, 180, 255, 255)).save(sample_img)
+            out_png = os.path.join(td, "overlay.png")
+
+            self.assertEqual(parse_color("#0f8"), (0, 255, 136, 245))
+            self.assertEqual(parse_color("red", opacity=0.5)[3], 128)
+
+            res = overlay.draw_scheme(
+                elements=[
+                    {"type": "line", "x1": 50, "y1": 100, "x2": 200, "y2": 100, "color": "cyan", "dashed": True},
+                    {"type": "arrow", "x1": 100, "y1": 200, "x2": 350, "y2": 250, "color": "rose", "label": "Step 1"},
+                    {"type": "double_arrow", "x1": 100, "y1": 320, "x2": 350, "y2": 320, "color": "orange", "head": "open"},
+                    {"type": "curved_arrow", "x1": 400, "y1": 150, "x2": 650, "y2": 350, "color": "green", "label": "Curved"},
+                    {"type": "elbow_arrow", "x1": 400, "y1": 450, "x2": 700, "y2": 520, "color": "purple", "head": "diamond"},
+                    {"type": "callout", "x1": 200, "y1": 500, "x2": 350, "y2": 420, "color": "blue", "label": "Look here"},
+                    {"type": "rect", "x1": 500, "y1": 100, "x2": 700, "y2": 220, "color": "yellow", "fill": "yellow"},
+                    {"type": "circle", "x": 600, "y": 400, "r": 35, "color": "pink"},
+                    {"type": "highlight", "x1": 50, "y1": 700, "x2": 300, "y2": 760},
+                    {"type": "target", "x": 500, "y": 500, "color": "red", "label": "Target"},
+                    {"type": "badge", "x": 120, "y": 120, "text": "1", "color": "indigo"},
+                    {"type": "text", "x": 50, "y": 820, "text": "Agent Note", "color": "white"},
+                    {"type": "image", "path": sample_img, "x": 750, "y": 650, "w": 120, "caption": "Preview"},
+                ],
+                style="excalidraw",
+                panel=True,
+                save_path=out_png,
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["elements"], 13)
+            self.assertTrue(os.path.isfile(out_png))
+            rendered = Image.open(out_png)
+            self.assertEqual(rendered.size, (800, 600))
+            # Verify non-transparent pixels exist
+            self.assertGreater(rendered.getchannel("A").getbbox()[2], 0)
+
+            # Undo -> empty, Redo -> 13 elements, Clear -> 0
+            u = overlay.undo()
+            self.assertTrue(u["undone"])
+            self.assertEqual(u["elements"], 0)
+            r = overlay.redo()
+            self.assertTrue(r["redone"])
+            self.assertEqual(r["elements"], 13)
+            c = overlay.clear()
+            self.assertEqual(c["elements"], 0)
+            overlay.close()
+
+
+class TestAccessibilityTypeToTalk(unittest.TestCase):
+    def test_parse_type_combo_and_resolve_binding(self):
+        import importlib.machinery
+        import importlib.util
+
+        ptt_path = os.path.join(REPO_ROOT, "bin", "t3-chan-ptt")
+        loader = importlib.machinery.SourceFileLoader("t3_chan_ptt_mod", ptt_path)
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+
+        mods, code, label = mod.parse_type_combo("super+shift+t")
+        self.assertEqual(mods, frozenset({"super", "shift"}))
+        self.assertEqual(code, 20)
+        self.assertEqual(label, "Shift+Super+T")
+
+        mods2, code2, label2 = mod.parse_type_combo("f9")
+        self.assertEqual(mods2, frozenset())
+        self.assertEqual(code2, 67)
+        self.assertEqual(label2, "F9")
+
+        enabled, rmods, rcode, rlabel = mod.resolve_type_binding({"TYPE_INPUT_ENABLED": "1", "TYPE_COMBO": "ctrl+alt+t"})
+        self.assertTrue(enabled)
+        self.assertEqual(rmods, frozenset({"ctrl", "alt"}))
+        self.assertEqual(rcode, 20)
+        self.assertIn("T", rlabel)
+
+        dis, _, _, _ = mod.resolve_type_binding({"TYPE_INPUT_ENABLED": "0", "TYPE_COMBO": "f9"})
+        self.assertFalse(dis)
 
 
 class TestVoiceCommandRouting(unittest.TestCase):

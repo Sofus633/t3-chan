@@ -1,29 +1,45 @@
 """Real-time Pilot Observe -> Plan -> Act desktop control loop.
 
 Features:
-- Sub-second observe/act cycles with batched micro-actions (click + type + enter in one turn)
-- Pluggable vision backends: `openai` (OpenAI / local llama-server / Ollama / vLLM),
-  `gemini` (Google Gemini Vision API), `t3` (local T3 Code CLI bridge), and `mock` (testing)
+- Sub-second observe/act cycles with batched micro-actions (click + type + enter + draw in one turn)
+- Local-first, external-capable vision backends:
+    * `local` / `http`: persistent keep-alive HTTP client for local servers (llama-server,
+      Ollama, vLLM, LM Studio) or any external chat-completions vision endpoint
+    * `ollama`: native Ollama `/api/chat` with raw base64 images & `keep_alive`
+    * `stream`: continuous background frame ring-buffer feeding multi-frame temporal sequences
+      or short MP4 clips to video-capable vision models (eliminates per-step capture stall)
+    * `t3`: global T3 Code CLI bridge with warm thread reuse (`t3 thread start` -> `send`)
 - Perceptual dHash frame-diffing so unchanged frames are flagged to avoid wasted steps
 - Instant physical human-takeover abort & hard step/rate-limit guardrails
 """
 from __future__ import annotations
 
+import base64
+import http.client
 import json
 import os
 import re
 import shutil
+import socket
+import statistics
 import subprocess
 import tempfile
 import time
-import urllib.request
+import urllib.parse
 from dataclasses import dataclass, field
 
 from .daemon import ControlClient, DEFAULT_SOCK, _notify_bubble
 from .display import get_focused_window_info
 from .input_engine import AbortedByUser, InputEngine
 from .takeover import TakeoverMonitor
-from .vision import Frame, capture_frame, hamming_distance
+from .vision import (
+    DEFAULT_JPEG_QUALITY,
+    DEFAULT_MAX_WIDTH,
+    Frame,
+    ScreenStream,
+    capture_frame,
+    hamming_distance,
+)
 
 SYSTEM_PROMPT = """You are t3-chan Pilot, an ultra-low-latency desktop control agent on Linux.
 You see the user's focused monitor (coordinates normalized to 0..1000 on both X and Y axes;
@@ -49,11 +65,22 @@ Supported ops:
 - type: {"op":"type","text":"..."}
 - key: {"op":"key","combo":"ctrl+l"}
 - wait: {"op":"wait","ms":200}
+- draw: {"op":"draw","style":"excalidraw","panel":true,"ttl_ms":5000,"elements":[{"type":"curved_arrow","x1":300,"y1":200,"x2":500,"y2":320,"color":"rose","label":"Click here"}]}
+  (element types: line, polyline, arrow, double_arrow, curved_arrow, elbow_arrow, callout, rect, ellipse, highlight, target, badge, text, image)
+- draw_clear: {"op":"draw_clear"}
 
 Batch obvious consecutive micro-actions (e.g., click input box -> type -> enter) in ONE response for minimal latency.
 Set "done": true with "actions": [] as soon as the user's goal is achieved or cannot be completed safely.
 Never perform destructive system actions (formatting disks, deleting files, sending money) without explicit instruction.
 """
+
+# Common local vision inference servers checked automatically (local-first discovery)
+LOCAL_VISION_CANDIDATES: tuple[tuple[str, str, int, str], ...] = (
+    ("ollama", "127.0.0.1", 11434, "http://127.0.0.1:11434/api/chat"),
+    ("http", "127.0.0.1", 8080, "http://127.0.0.1:8080/v1/chat/completions"),
+    ("http", "127.0.0.1", 8000, "http://127.0.0.1:8000/v1/chat/completions"),
+    ("http", "127.0.0.1", 1234, "http://127.0.0.1:1234/v1/chat/completions"),
+)
 
 
 def extract_json_object(raw: str) -> dict:
@@ -73,19 +100,110 @@ def extract_json_object(raw: str) -> dict:
     return data
 
 
+class _KeepAliveJsonClient:
+    """Persistent HTTP/HTTPS keep-alive JSON client (eliminates per-step TCP/TLS handshake)."""
+
+    def __init__(self, url: str, timeout: float = 20.0):
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError(f"Invalid vision endpoint URL: {url}")
+        self.url = url
+        self.scheme = parsed.scheme
+        self.host = parsed.hostname
+        self.port = parsed.port or (443 if self.scheme == "https" else 80)
+        self.path = parsed.path or "/"
+        if parsed.query:
+            self.path = f"{self.path}?{parsed.query}"
+        self.timeout = timeout
+        self._conn: http.client.HTTPConnection | None = None
+
+    def _connect(self) -> http.client.HTTPConnection:
+        if self._conn is None:
+            if self.scheme == "https":
+                self._conn = http.client.HTTPSConnection(self.host, self.port, timeout=self.timeout)
+            else:
+                self._conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
+        return self._conn
+
+    def post_json(self, body: dict, headers: dict[str, str] | None = None) -> dict:
+        payload = json.dumps(body, separators=(",", ":")).encode("utf-8")
+        req_headers = {
+            "Content-Type": "application/json",
+            "Connection": "keep-alive",
+            "Content-Length": str(len(payload)),
+        }
+        if headers:
+            req_headers.update(headers)
+
+        last_err: Exception | None = None
+        for attempt in range(2):
+            conn = self._connect()
+            try:
+                conn.request("POST", self.path, body=payload, headers=req_headers)
+                resp = conn.getresponse()
+                raw = resp.read()
+                if resp.status >= 400:
+                    raise RuntimeError(f"HTTP {resp.status} from {self.url}: {raw.decode('utf-8', errors='replace')[:300]}")
+                return json.loads(raw.decode("utf-8"))
+            except (http.client.HTTPException, OSError) as e:
+                last_err = e
+                self.close()
+                if attempt == 1:
+                    raise
+        raise RuntimeError(f"HTTP request failed: {last_err}")
+
+    def close(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except OSError:
+                pass
+            self._conn = None
+
+
+def _probe_tcp(host: str, port: int, timeout: float = 0.12) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def discover_local_vision_server() -> tuple[str, str] | None:
+    """Return `(backend_kind, url)` for the first listening local vision server, or None."""
+    for kind, host, port, url in LOCAL_VISION_CANDIDATES:
+        if _probe_tcp(host, port):
+            return (kind, url)
+    return None
+
+
 class VisionBackend:
+    """Abstract vision planner backend."""
+
+    name: str = "base"
+
     def plan(self, goal: str, frame: Frame | None, history: list[dict], window_info: dict) -> dict:
         raise NotImplementedError
 
+    def close(self) -> None:
+        pass
 
-class OpenAIVisionBackend(VisionBackend):
-    """Any OpenAI-compatible Vision Chat Completions API (OpenAI, Ollama, llama-server, vLLM)."""
+
+class HttpVisionBackend(VisionBackend):
+    """Persistent keep-alive chat-completions HTTP Vision API backend.
+
+    Works with local inference servers (llama-server, Ollama `/v1/chat/completions`,
+    vLLM, LM Studio) as well as any external chat-completions vision endpoint.
+    """
+
+    name: str = "http"
 
     def __init__(self, url: str, model: str, api_key: str = "", timeout: float = 20.0):
         self.url = url
         self.model = model
         self.api_key = api_key
         self.timeout = timeout
+        self._client = _KeepAliveJsonClient(url, timeout=timeout)
 
     def plan(self, goal: str, frame: Frame | None, history: list[dict], window_info: dict) -> dict:
         hist_txt = json.dumps(history[-5:], separators=(",", ":")) if history else "[]"
@@ -101,7 +219,7 @@ class OpenAIVisionBackend(VisionBackend):
                 "type": "image_url",
                 "image_url": {"url": f"data:image/jpeg;base64,{frame.to_base64()}", "detail": "low"},
             })
-        payload = json.dumps({
+        body = {
             "model": self.model,
             "messages": [
                 {"role": "system", "content": SYSTEM_PROMPT},
@@ -109,55 +227,173 @@ class OpenAIVisionBackend(VisionBackend):
             ],
             "temperature": 0.1,
             "max_tokens": 400,
-        }).encode("utf-8")
-        headers = {"Content-Type": "application/json"}
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
-        req = urllib.request.Request(self.url, data=payload, headers=headers)
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        }
+        headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else None
+        data = self._client.post_json(body, headers=headers)
         content = ((data.get("choices") or [{}])[0].get("message") or {}).get("content", "")
         return extract_json_object(content)
 
+    def close(self) -> None:
+        self._client.close()
 
-class GeminiVisionBackend(VisionBackend):
-    """Google Gemini generateContent Vision API."""
 
-    def __init__(self, api_key: str, model: str = "gemini-2.5-flash", timeout: float = 20.0):
-        self.api_key = api_key
+class OllamaVisionBackend(VisionBackend):
+    """Native local Ollama `/api/chat` vision backend with raw base64 images & hot keep_alive."""
+
+    name: str = "ollama"
+
+    def __init__(
+        self,
+        url: str = "http://127.0.0.1:11434/api/chat",
+        model: str = "qwen2.5vl:3b",
+        timeout: float = 25.0,
+    ):
+        self.url = url
         self.model = model
         self.timeout = timeout
+        self._client = _KeepAliveJsonClient(url, timeout=timeout)
 
     def plan(self, goal: str, frame: Frame | None, history: list[dict], window_info: dict) -> dict:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
         hist_txt = json.dumps(history[-5:], separators=(",", ":")) if history else "[]"
         win_txt = json.dumps(window_info, separators=(",", ":"))
-        parts: list[dict] = [
-            {"text": f"{SYSTEM_PROMPT}\n\nGoal: {goal}\nFocused window: {win_txt}\nRecent steps: {hist_txt}"}
-        ]
+        user_msg: dict = {
+            "role": "user",
+            "content": f"Goal: {goal}\nFocused window: {win_txt}\nRecent steps: {hist_txt}\nRespond with JSON only.",
+        }
         if frame is not None:
-            parts.append({"inline_data": {"mime_type": "image/jpeg", "data": frame.to_base64()}})
-        payload = json.dumps({
-            "contents": [{"parts": parts}],
-            "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
-        }).encode("utf-8")
-        req = urllib.request.Request(
-            url,
-            data=payload,
-            headers={
-                "Content-Type": "application/json",
-                "x-goog-api-key": self.api_key,
-            },
+            user_msg["images"] = [frame.to_base64()]
+        body = {
+            "model": self.model,
+            "stream": False,
+            "format": "json",
+            "keep_alive": "10m",
+            "think": False,
+            "options": {"temperature": 0.1, "num_predict": 400},
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                user_msg,
+            ],
+        }
+        data = self._client.post_json(body)
+        content = (data.get("message") or {}).get("content", "")
+        return extract_json_object(content)
+
+    def close(self) -> None:
+        self._client.close()
+
+
+class StreamVisionBackend(VisionBackend):
+    """Live frame-stream / video-reading Vision backend.
+
+    Uses a continuous background `ScreenStream` ring buffer instead of blocking on an
+    isolated single screenshot per step (<0.1ms frame retrieval once warm), and sends
+    either a temporal sequence of recent distinct keyframes (`stream_format="frames"`)
+    or a short MP4 video clip (`stream_format="video"`) to a video-capable vision model
+    (e.g. Qwen2.5-VL, MiniCPM-V, SmolVLM2, InternVL) over persistent HTTP keep-alive.
+    """
+
+    name: str = "stream"
+
+    def __init__(
+        self,
+        url: str,
+        model: str,
+        api_key: str = "",
+        fps: float = 2.0,
+        max_frames: int = 3,
+        stream_format: str = "frames",
+        max_width: int = DEFAULT_MAX_WIDTH,
+        jpeg_quality: int = DEFAULT_JPEG_QUALITY,
+        draw_grid: bool = True,
+        timeout: float = 25.0,
+        stream: ScreenStream | None = None,
+    ):
+        self.url = url
+        self.model = model
+        self.api_key = api_key
+        self.max_frames = max(1, min(8, int(max_frames)))
+        self.stream_format = stream_format.lower().strip()
+        self.timeout = timeout
+        self._client = _KeepAliveJsonClient(url, timeout=timeout)
+        self._owns_stream = stream is None
+        self.stream = stream or ScreenStream(
+            fps=fps,
+            buffer_size=max(6, self.max_frames * 2),
+            max_width=max_width,
+            jpeg_quality=jpeg_quality,
+            draw_grid=draw_grid,
         )
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        cands = data.get("candidates") or [{}]
-        text = (((cands[0].get("content") or {}).get("parts") or [{}])[0]).get("text", "")
-        return extract_json_object(text)
+        if self._owns_stream:
+            self.stream.start()
+
+    def get_latest_frame(self) -> Frame | None:
+        return self.stream.latest(wait_timeout=2.5)
+
+    def plan(self, goal: str, frame: Frame | None, history: list[dict], window_info: dict) -> dict:
+        frames = self.stream.recent_keyframes(max_frames=self.max_frames, min_hamming=2)
+        if not frames and frame is not None:
+            frames = [frame]
+        hist_txt = json.dumps(history[-5:], separators=(",", ":")) if history else "[]"
+        win_txt = json.dumps(window_info, separators=(",", ":"))
+
+        now_t = frames[-1].timestamp if frames else time.monotonic()
+        offsets = [f"t={fr.timestamp - now_t:+.2f}s" for fr in frames]
+        user_content: list[dict] = [
+            {
+                "type": "text",
+                "text": (
+                    f"Live screen stream ({len(frames)} frames: {', '.join(offsets)}).\n"
+                    f"Goal: {goal}\nFocused window: {win_txt}\nRecent steps: {hist_txt}\n"
+                    "Use the newest frame for exact click coordinates. Respond with JSON only."
+                ),
+            }
+        ]
+
+        if self.stream_format == "video" and len(frames) >= 2:
+            clip = self.stream.encode_mp4_clip(frames, fps=max(1.0, self.stream.fps))
+            if clip:
+                b64_vid = base64.b64encode(clip).decode("ascii")
+                user_content.append({
+                    "type": "video_url",
+                    "video_url": {"url": f"data:video/mp4;base64,{b64_vid}"},
+                })
+            else:
+                for fr in frames:
+                    user_content.append({
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/jpeg;base64,{fr.to_base64()}", "detail": "low"},
+                    })
+        else:
+            for fr in frames:
+                user_content.append({
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/jpeg;base64,{fr.to_base64()}", "detail": "low"},
+                })
+
+        body = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": user_content},
+            ],
+            "temperature": 0.1,
+            "max_tokens": 400,
+        }
+        headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else None
+        data = self._client.post_json(body, headers=headers)
+        content = ((data.get("choices") or [{}])[0].get("message") or {}).get("content", "")
+        return extract_json_object(content)
+
+    def close(self) -> None:
+        if self._owns_stream:
+            self.stream.stop()
+        self._client.close()
 
 
 class T3CLIVisionBackend(VisionBackend):
-    """Bridge through local T3 Code CLI (zero extra API keys needed)."""
+    """Global T3 Code CLI vision bridge (zero extra API keys, reuses one warm thread)."""
+
+    name: str = "t3"
 
     def __init__(
         self,
@@ -165,6 +401,7 @@ class T3CLIVisionBackend(VisionBackend):
         t3_bin: str | None = None,
         provider: str | None = None,
         model: str | None = None,
+        reuse_thread: bool = True,
     ):
         self.project = project or os.getcwd()
         self.t3_bin = t3_bin or os.environ.get("T3CODE_CLI_PATH") or os.path.expanduser("~/.t3/bin/t3")
@@ -172,6 +409,8 @@ class T3CLIVisionBackend(VisionBackend):
             self.t3_bin = shutil.which("t3") or ""
         self.provider = provider if provider is not None else os.environ.get("T3_CHAN_T3_PROVIDER", "")
         self.model = model if model is not None else os.environ.get("T3_CHAN_T3_MODEL", "")
+        self.reuse_thread = reuse_thread
+        self._thread_id: str | None = None
 
     def plan(self, goal: str, frame: Frame | None, history: list[dict], window_info: dict) -> dict:
         if not self.t3_bin:
@@ -183,17 +422,28 @@ class T3CLIVisionBackend(VisionBackend):
             if frame is not None:
                 with open(img_path, "wb") as f:
                     f.write(frame.jpeg_bytes)
-            prompt = (
-                f"{SYSTEM_PROMPT}\n\n"
-                f"Read the screenshot at `{img_path}` using read_file.\n"
-                f"Goal: {goal}\nFocused window: {json.dumps(window_info)}\n"
-                f"Recent steps: {json.dumps(history[-4:])}\n"
-                "Output ONLY the JSON object."
-            )
-            cmd = [self.t3_bin, "thread", "start", self.project]
-            if self.provider and self.model:
-                cmd.extend(["--provider", self.provider, "--model", self.model])
-            cmd.extend(["--wait", "--json", "-"])
+
+            if self._thread_id and self.reuse_thread:
+                prompt = (
+                    f"Read the updated screenshot at `{img_path}` using read_file.\n"
+                    f"Goal: {goal}\nFocused window: {json.dumps(window_info)}\n"
+                    f"Recent steps: {json.dumps(history[-4:])}\n"
+                    "Output ONLY the JSON object."
+                )
+                cmd = [self.t3_bin, "thread", "send", self._thread_id, "--wait", "--json", "-"]
+            else:
+                prompt = (
+                    f"{SYSTEM_PROMPT}\n\n"
+                    f"Read the screenshot at `{img_path}` using read_file.\n"
+                    f"Goal: {goal}\nFocused window: {json.dumps(window_info)}\n"
+                    f"Recent steps: {json.dumps(history[-4:])}\n"
+                    "Output ONLY the JSON object."
+                )
+                cmd = [self.t3_bin, "thread", "start", self.project]
+                if self.provider and self.model:
+                    cmd.extend(["--provider", self.provider, "--model", self.model])
+                cmd.extend(["--wait", "--json", "-"])
+
             res = subprocess.run(
                 cmd,
                 input=prompt,
@@ -205,6 +455,10 @@ class T3CLIVisionBackend(VisionBackend):
             if res.returncode != 0:
                 raise RuntimeError(f"t3 CLI failed: {res.stderr.strip()}")
             data = json.loads(res.stdout)
+            if self.reuse_thread and not self._thread_id:
+                tid = data.get("threadId") or (data.get("thread") or {}).get("threadId") or data.get("id")
+                if isinstance(tid, str) and tid:
+                    self._thread_id = tid
             reply = data.get("reply") or ""
             if not reply and isinstance(data.get("messages"), list):
                 for m in reversed(data["messages"]):
@@ -219,69 +473,141 @@ class T3CLIVisionBackend(VisionBackend):
                 pass
 
 
-class MockVisionBackend(VisionBackend):
-    """Deterministic scripted backend for automated testing & demos."""
-
-    def __init__(self, script: list[dict] | None = None):
-        self.script = list(script or [
-            {
-                "thought": "Moving pointer to center and clicking",
-                "say": "Clicking center",
-                "done": False,
-                "actions": [
-                    {"op": "move", "x": 500, "y": 500, "coord_space": "norm1000"},
-                    {"op": "click", "x": 500, "y": 500, "coord_space": "norm1000"},
-                ],
-            },
-            {
-                "thought": "Goal complete",
-                "say": "All done",
-                "done": True,
-                "actions": [],
-            },
-        ])
-        self._idx = 0
-
-    def plan(self, goal: str, frame: Frame | None, history: list[dict], window_info: dict) -> dict:
-        if self._idx >= len(self.script):
-            return {"thought": "Finished", "say": "", "done": True, "actions": []}
-        step = self.script[self._idx]
-        self._idx += 1
-        return step
-
-
 def resolve_backend(name: str = "auto") -> VisionBackend:
+    """Resolve the fastest available vision backend (local-first, external-capable, T3 fallback)."""
     choice = name.lower().strip()
-    if choice == "mock":
-        return MockVisionBackend()
+    env_url = os.environ.get("T3_CHAN_VISION_URL", "").strip()
+    env_key = os.environ.get("T3_CHAN_VISION_API_KEY", "").strip()
+    env_model = os.environ.get("T3_CHAN_VISION_MODEL", "").strip()
 
-    if choice in ("auto", "openai"):
-        url = os.environ.get("T3_CHAN_VISION_URL", "")
-        key = os.environ.get("T3_CHAN_VISION_API_KEY") or os.environ.get("OPENAI_API_KEY", "")
-        model = os.environ.get("T3_CHAN_VISION_MODEL", "gpt-4o-mini")
-        if url or key:
-            return OpenAIVisionBackend(
-                url=url or "https://api.openai.com/v1/chat/completions",
-                model=model,
-                api_key=key,
+    if choice == "stream":
+        url = env_url
+        if not url:
+            found = discover_local_vision_server()
+            if found:
+                kind, found_url = found
+                url = (
+                    "http://127.0.0.1:11434/v1/chat/completions"
+                    if kind == "ollama"
+                    else found_url
+                )
+        if not url:
+            raise RuntimeError(
+                "No local vision server detected and T3_CHAN_VISION_URL is unset for 'stream' backend. "
+                "Start llama-server/ollama/vLLM locally or set T3_CHAN_VISION_URL."
             )
-        if choice == "openai":
-            raise RuntimeError("Set OPENAI_API_KEY or T3_CHAN_VISION_URL for openai backend")
+        return StreamVisionBackend(
+            url=url,
+            model=env_model or "qwen2.5-vl",
+            api_key=env_key,
+            fps=float(os.environ.get("T3_CHAN_STREAM_FPS", "2.0")),
+            max_frames=int(os.environ.get("T3_CHAN_STREAM_FRAMES", "3")),
+            stream_format=os.environ.get("T3_CHAN_VISION_STREAM_FORMAT", "frames"),
+        )
 
-    if choice in ("auto", "gemini"):
-        gkey = os.environ.get("GEMINI_API_KEY", "")
-        if gkey:
-            return GeminiVisionBackend(
-                api_key=gkey,
-                model=os.environ.get("T3_CHAN_GEMINI_MODEL", "gemini-2.5-flash"),
+    if choice == "ollama":
+        url = env_url if env_url.endswith("/api/chat") else "http://127.0.0.1:11434/api/chat"
+        return OllamaVisionBackend(url=url, model=env_model or "qwen2.5vl:3b")
+
+    if choice in ("local", "http"):
+        url = env_url
+        if not url:
+            found = discover_local_vision_server()
+            if found:
+                kind, found_url = found
+                if kind == "ollama" and choice == "local":
+                    return OllamaVisionBackend(url=found_url, model=env_model or "qwen2.5vl:3b")
+                url = "http://127.0.0.1:11434/v1/chat/completions" if kind == "ollama" else found_url
+        if not url:
+            raise RuntimeError(
+                f"No local vision server found on ports 11434/8080/8000/1234 and T3_CHAN_VISION_URL is unset for '{choice}' backend."
             )
-        if choice == "gemini":
-            raise RuntimeError("Set GEMINI_API_KEY for gemini backend")
+        return HttpVisionBackend(url=url, model=env_model or "qwen2.5-vl", api_key=env_key)
 
-    if choice in ("auto", "t3"):
+    if choice == "auto":
+        # 1. Explicit stream mode via env
+        if os.environ.get("T3_CHAN_VISION_MODE", "").lower() == "stream" and (env_url or discover_local_vision_server()):
+            return resolve_backend("stream")
+        # 2. Local-first: prefer an actively listening local vision server (fastest latency)
+        local = discover_local_vision_server()
+        if local and not env_url:
+            kind, found_url = local
+            if kind == "ollama":
+                return OllamaVisionBackend(url=found_url, model=env_model or "qwen2.5vl:3b")
+            return HttpVisionBackend(url=found_url, model=env_model or "qwen2.5-vl", api_key=env_key)
+        # 3. Configured local or external HTTP vision endpoint
+        if env_url:
+            if env_url.rstrip("/").endswith("/api/chat"):
+                return OllamaVisionBackend(url=env_url, model=env_model or "qwen2.5vl:3b")
+            return HttpVisionBackend(url=env_url, model=env_model or "vision", api_key=env_key)
+        # 4. Zero-key global T3 Code CLI bridge
         return T3CLIVisionBackend()
 
-    raise ValueError(f"Unknown vision backend: '{name}'")
+    if choice == "t3":
+        return T3CLIVisionBackend()
+
+    raise ValueError(f"Unknown vision backend: '{name}' (supported: auto, local, http, ollama, stream, t3)")
+
+
+def benchmark_vision_backends(runs: int = 3) -> dict:
+    """Benchmark capture paths (single-shot vs stream ring-buffer) and probe available vision backends."""
+    report: dict = {
+        "ok": True,
+        "scope": "vision_pipeline_and_backend_probe",
+        "note": "Measures single-shot vs stream frame retrieval latency and detects running local/external/T3 backends.",
+        "local_servers": [],
+        "external_configured": bool(os.environ.get("T3_CHAN_VISION_URL", "").strip()),
+        "t3_cli_available": bool(T3CLIVisionBackend().t3_bin),
+        "selected_auto_backend": None,
+        "capture_comparison": {},
+    }
+
+    for kind, host, port, url in LOCAL_VISION_CANDIDATES:
+        t0 = time.perf_counter()
+        up = _probe_tcp(host, port, timeout=0.12)
+        report["local_servers"].append({
+            "kind": kind,
+            "url": url,
+            "reachable": up,
+            "probe_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        })
+
+    try:
+        auto_be = resolve_backend("auto")
+        report["selected_auto_backend"] = auto_be.name
+        auto_be.close()
+    except Exception as e:
+        report["selected_auto_backend"] = f"error: {e}"
+
+    # Benchmark single-shot capture vs warm ScreenStream ring-buffer retrieval
+    try:
+        single_times = []
+        last_frame: Frame | None = None
+        for _ in range(max(1, runs)):
+            fr = capture_frame(max_width=DEFAULT_MAX_WIDTH, jpeg_quality=DEFAULT_JPEG_QUALITY, draw_grid=True)
+            single_times.append(fr.capture_ms)
+            last_frame = fr
+
+        stream = ScreenStream(fps=2.0, max_width=DEFAULT_MAX_WIDTH, jpeg_quality=DEFAULT_JPEG_QUALITY, draw_grid=True)
+        if last_frame is not None:
+            stream.push_frame(last_frame)
+        stream_read_times = []
+        for _ in range(20):
+            t0 = time.perf_counter()
+            _ = stream.latest(wait_timeout=0.05)
+            stream_read_times.append((time.perf_counter() - t0) * 1000.0)
+
+        report["capture_comparison"] = {
+            "single_shot_median_ms": round(statistics.median(single_times), 2),
+            "stream_ring_read_median_ms": round(statistics.median(stream_read_times), 4),
+            "frame_size_kb": round(len(last_frame.jpeg_bytes) / 1024.0, 1) if last_frame else 0.0,
+            "resolution": [last_frame.width, last_frame.height] if last_frame else [0, 0],
+            "capture_backend": last_frame.backend if last_frame else "none",
+        }
+    except Exception as e:
+        report["capture_comparison"] = {"error": str(e)}
+
+    return report
 
 
 @dataclass
@@ -340,13 +666,23 @@ def run_pilot_loop(
             frame: Frame | None = None
             cap_ms = 0.0
             if not skip_capture:
-                frame = capture_frame(max_width=1280, jpeg_quality=72, draw_grid=draw_grid)
-                cap_ms = frame.capture_ms
-                if prev_hash is not None and hamming_distance(prev_hash, frame.dhash) <= 1:
-                    unchanged_streak += 1
+                if isinstance(backend, StreamVisionBackend):
+                    t_cap = time.perf_counter()
+                    frame = backend.get_latest_frame()
+                    cap_ms = round((time.perf_counter() - t_cap) * 1000.0, 2)
                 else:
-                    unchanged_streak = 0
-                prev_hash = frame.dhash
+                    frame = capture_frame(
+                        max_width=DEFAULT_MAX_WIDTH,
+                        jpeg_quality=DEFAULT_JPEG_QUALITY,
+                        draw_grid=draw_grid,
+                    )
+                    cap_ms = frame.capture_ms
+                if frame is not None:
+                    if prev_hash is not None and hamming_distance(prev_hash, frame.dhash) <= 1:
+                        unchanged_streak += 1
+                    else:
+                        unchanged_streak = 0
+                    prev_hash = frame.dhash
 
             win_info = get_focused_window_info()
             t_plan = time.perf_counter()
@@ -446,6 +782,7 @@ def run_pilot_loop(
             total_ms=round((time.perf_counter() - t_start) * 1000.0, 2),
         )
     finally:
+        backend.close()
         if local_takeover is not None:
             local_takeover.stop()
         if local_engine is not None:

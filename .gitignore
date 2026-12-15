@@ -3,6 +3,10 @@ bubble/t3-chan-bubble
 bubble/*.o
 bubble/*-protocol.c
 bubble/*-client-protocol.h
+draw/t3-chan-draw
+draw/*.o
+draw/*-protocol.c
+draw/*-client-protocol.h
 build/
 
 # Python caches & virtualenvs

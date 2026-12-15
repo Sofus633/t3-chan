@@ -21,8 +21,13 @@ for candidate in (DATA_DIR, REPO_ROOT):
 from control import __version__  # noqa: E402
 from control.daemon import ControlClient, ControlDaemon, DEFAULT_SOCK  # noqa: E402
 from control.input_engine import InputEngine  # noqa: E402
-from control.pilot_loop import resolve_backend, run_pilot_loop  # noqa: E402
-from control.vision import capture_frame  # noqa: E402
+from control.pilot_loop import benchmark_vision_backends, resolve_backend, run_pilot_loop  # noqa: E402
+from control.vision import (  # noqa: E402
+    DEFAULT_JPEG_QUALITY,
+    DEFAULT_MAX_WIDTH,
+    benchmark_capture_configs,
+    capture_frame,
+)
 
 
 def _send_batch(actions: list[dict], sock: str, dry_run: bool) -> dict:
@@ -38,10 +43,32 @@ def _send_batch(actions: list[dict], sock: str, dry_run: bool) -> dict:
         eng.close()
 
 
+def _send_draw(payload: dict, sock: str, dry_run: bool) -> dict:
+    if not dry_run:
+        client = ControlClient(sock_path=sock)
+        if client.is_running():
+            return client.call(payload)
+    eng = InputEngine(dry_run=dry_run)
+    try:
+        return eng.draw_scheme(
+            elements=payload.get("elements"),
+            action=str(payload.get("action", "add")),
+            clear=bool(payload.get("clear", False)),
+            style=payload.get("style"),
+            panel=payload.get("panel"),
+            coord_space=str(payload.get("coord_space", "norm1000")),
+            ttl_ms=float(payload["ttl_ms"]) if payload.get("ttl_ms") is not None else None,
+            element_id=payload.get("element_id"),
+            save_path=payload.get("save_path"),
+        )
+    finally:
+        eng.close()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="t3-chan-control",
-        description="Pilot ultra-low-latency mouse, keyboard, and vision control for t3-chan",
+        description="Pilot ultra-low-latency mouse, keyboard, draw overlay, and vision control for t3-chan",
     )
     parser.add_argument("--version", action="version", version=f"t3-chan-control {__version__}")
     parser.add_argument("--sock", default=DEFAULT_SOCK, help="Control daemon Unix socket path")
@@ -93,19 +120,85 @@ def main() -> int:
     p_key = sub.add_parser("key", help="Press a key combo (e.g. ctrl+c, alt+tab, enter)")
     p_key.add_argument("combo")
 
+    p_draw = sub.add_parser("draw", help="Excalidraw-style on-screen annotation overlay (lines, arrows, shapes, images)")
+    p_draw.add_argument("--space", default="norm1000", choices=["focused", "norm1000", "norm1", "global"])
+    p_draw.add_argument("--color", default="rose", help="Named color or #RRGGBB[#AA]")
+    p_draw.add_argument("--width", type=int, default=4, help="Stroke width in pixels")
+    p_draw.add_argument("--style", default=None, choices=["excalidraw", "clean"], help="Hand-drawn or clean style")
+    p_draw.add_argument("--panel", action="store_true", help="Show floating Excalidraw-style tool panel HUD")
+    p_draw.add_argument("--clear", action="store_true", help="Clear existing elements before drawing")
+    p_draw.add_argument("--ttl-ms", type=float, default=None, help="Auto-clear after N milliseconds")
+    p_draw.add_argument("--out", default="", help="Optional PNG path to save the rendered overlay")
+    dsub = p_draw.add_subparsers(dest="draw_cmd", required=True)
+
+    for aname in ("arrow", "double-arrow", "curved-arrow", "elbow-arrow", "callout", "line"):
+        pa = dsub.add_parser(aname, help=f"Draw a {aname} from (x1,y1) to (x2,y2)")
+        pa.add_argument("x1", type=float)
+        pa.add_argument("y1", type=float)
+        pa.add_argument("x2", type=float)
+        pa.add_argument("y2", type=float)
+        pa.add_argument("--label", default="")
+        pa.add_argument("--head", default="filled", choices=["filled", "open", "diamond", "dot", "bar"])
+        pa.add_argument("--dashed", action="store_true")
+
+    pr = dsub.add_parser("rect", help="Draw a rectangle from (x1,y1) to (x2,y2)")
+    pr.add_argument("x1", type=float)
+    pr.add_argument("y1", type=float)
+    pr.add_argument("x2", type=float)
+    pr.add_argument("y2", type=float)
+    pr.add_argument("--fill", default="")
+    pr.add_argument("--label", default="")
+    pr.add_argument("--dashed", action="store_true")
+
+    pc = dsub.add_parser("circle", help="Draw a circle at (x,y) with radius r")
+    pc.add_argument("x", type=float)
+    pc.add_argument("y", type=float)
+    pc.add_argument("r", type=float)
+    pc.add_argument("--fill", default="")
+    pc.add_argument("--label", default="")
+
+    pt = dsub.add_parser("text", help="Draw a text badge at (x,y)")
+    pt.add_argument("x", type=float)
+    pt.add_argument("y", type=float)
+    pt.add_argument("text", nargs="+")
+    pt.add_argument("--font-size", type=int, default=18)
+
+    pi = dsub.add_parser("image", help="Display an image file on screen at (x,y)")
+    pi.add_argument("path")
+    pi.add_argument("x", type=float)
+    pi.add_argument("y", type=float)
+    pi.add_argument("--w", type=float, default=None)
+    pi.add_argument("--h", type=float, default=None)
+    pi.add_argument("--opacity", type=float, default=1.0)
+    pi.add_argument("--caption", default="")
+
+    ps = dsub.add_parser("scheme", help="Draw a full JSON array of elements (or JSON object with elements)")
+    ps.add_argument("json_spec")
+
+    dsub.add_parser("undo", help="Undo last draw change")
+    dsub.add_parser("redo", help="Redo last undone draw change")
+    dsub.add_parser("clear", help="Clear the screen overlay")
+    dsub.add_parser("hide", help="Temporarily hide the overlay")
+    dsub.add_parser("show", help="Show the overlay")
+
     p_shot = sub.add_parser("screenshot", help="Capture focused monitor JPEG and report latency")
     p_shot.add_argument("--out", default="", help="Optional output JPEG file path")
-    p_shot.add_argument("--max-width", type=int, default=1280)
+    p_shot.add_argument("--max-width", type=int, default=DEFAULT_MAX_WIDTH)
+    p_shot.add_argument("--quality", type=int, default=DEFAULT_JPEG_QUALITY)
     p_shot.add_argument("--grid", action="store_true", help="Overlay 0..1000 coordinate grid")
 
     p_run = sub.add_parser("run", help="Run Pilot autonomous Observe->Plan->Act loop for a goal")
     p_run.add_argument("goal", nargs="+")
-    p_run.add_argument("--backend", default="auto", choices=["auto", "openai", "gemini", "t3", "mock"])
+    p_run.add_argument("--backend", default="auto", choices=["auto", "local", "http", "ollama", "stream", "t3"])
     p_run.add_argument("--max-steps", type=int, default=15)
     p_run.add_argument("--no-grid", action="store_true")
 
-    p_bench = sub.add_parser("benchmark", help="Measure sub-millisecond mouse dispatch latency")
+    p_bench = sub.add_parser(
+        "benchmark",
+        help="Measure local tool dispatch / capture / vision pipeline latency (excludes LLM thinking)",
+    )
     p_bench.add_argument("--iterations", type=int, default=50)
+    p_bench.add_argument("--mode", default="input", choices=["input", "capture", "vision", "all"])
 
     args = parser.parse_args()
 
@@ -183,8 +276,88 @@ def main() -> int:
         print(json.dumps(resp))
         return 0 if resp.get("ok") else 1
 
+    if args.cmd == "draw":
+        dcmd = args.draw_cmd
+        if dcmd in ("undo", "redo", "clear", "hide", "show"):
+            resp = _send_draw({"op": "draw", "action": dcmd}, args.sock, args.dry_run)
+            print(json.dumps(resp, indent=2))
+            return 0 if resp.get("ok") else 1
+
+        payload: dict = {
+            "op": "draw",
+            "action": "add",
+            "clear": args.clear,
+            "coord_space": args.space,
+            "panel": True if args.panel else None,
+            "style": args.style,
+            "ttl_ms": args.ttl_ms,
+            "save_path": args.out or None,
+        }
+        if dcmd == "scheme":
+            spec = json.loads(args.json_spec)
+            if isinstance(spec, list):
+                payload["elements"] = spec
+            elif isinstance(spec, dict):
+                payload.update(spec)
+                payload["op"] = "draw"
+            else:
+                raise ValueError("scheme JSON must be a list of elements or a scheme object")
+        elif dcmd in ("arrow", "double-arrow", "curved-arrow", "elbow-arrow", "callout", "line"):
+            payload["elements"] = [{
+                "type": dcmd.replace("-", "_"),
+                "x1": args.x1, "y1": args.y1, "x2": args.x2, "y2": args.y2,
+                "color": args.color, "width": args.width,
+                "head": args.head, "dashed": args.dashed, "label": args.label,
+            }]
+        elif dcmd == "rect":
+            el: dict = {
+                "type": "rect",
+                "x1": args.x1, "y1": args.y1, "x2": args.x2, "y2": args.y2,
+                "color": args.color, "width": args.width,
+                "dashed": args.dashed, "label": args.label,
+            }
+            if args.fill:
+                el["fill"] = args.fill
+            payload["elements"] = [el]
+        elif dcmd == "circle":
+            el = {
+                "type": "circle",
+                "x": args.x, "y": args.y, "r": args.r,
+                "color": args.color, "width": args.width, "label": args.label,
+            }
+            if args.fill:
+                el["fill"] = args.fill
+            payload["elements"] = [el]
+        elif dcmd == "text":
+            payload["elements"] = [{
+                "type": "text",
+                "x": args.x, "y": args.y,
+                "text": " ".join(args.text),
+                "color": args.color, "font_size": args.font_size,
+            }]
+        elif dcmd == "image":
+            el = {
+                "type": "image",
+                "path": args.path, "x": args.x, "y": args.y,
+                "opacity": args.opacity, "color": args.color, "caption": args.caption,
+            }
+            if args.w is not None:
+                el["w"] = args.w
+            if args.h is not None:
+                el["h"] = args.h
+            payload["elements"] = [el]
+
+        resp = _send_draw(payload, args.sock, args.dry_run)
+        print(json.dumps(resp, indent=2))
+        return 0 if resp.get("ok") else 1
+
     if args.cmd == "screenshot":
-        frame = capture_frame(max_width=args.max_width, draw_grid=args.grid, save_path=args.out or None)
+        frame = capture_frame(
+            max_width=args.max_width,
+            jpeg_quality=args.quality,
+            draw_grid=args.grid,
+            save_path=args.out or None,
+        )
         print(json.dumps({
             "ok": True,
             "width": frame.width,
@@ -209,22 +382,35 @@ def main() -> int:
             dry_run=args.dry_run,
             draw_grid=not args.no_grid,
             sock_path=args.sock,
-            skip_capture=(args.backend == "mock"),
         )
         print(json.dumps(res.to_dict(), indent=2))
         return 0 if res.ok else 1
 
     if args.cmd == "benchmark":
-        if not args.dry_run:
-            client = ControlClient(sock_path=args.sock)
-            if client.is_running():
-                print(json.dumps(client.call({"op": "benchmark", "iterations": args.iterations}), indent=2))
-                return 0
-        daemon = ControlDaemon(sock_path=args.sock, dry_run=args.dry_run, enable_takeover=False)
-        try:
-            print(json.dumps(daemon.handle_request({"op": "benchmark", "iterations": args.iterations}), indent=2))
-        finally:
-            daemon.engine.close()
+        def _run_input_bench() -> dict:
+            if not args.dry_run:
+                client = ControlClient(sock_path=args.sock)
+                if client.is_running():
+                    return client.call({"op": "benchmark", "iterations": args.iterations})
+            daemon = ControlDaemon(sock_path=args.sock, dry_run=args.dry_run, enable_takeover=False)
+            try:
+                return daemon.handle_request({"op": "benchmark", "iterations": args.iterations})
+            finally:
+                daemon.engine.close()
+
+        if args.mode == "input":
+            print(json.dumps(_run_input_bench(), indent=2))
+        elif args.mode == "capture":
+            print(json.dumps(benchmark_capture_configs(), indent=2))
+        elif args.mode == "vision":
+            print(json.dumps(benchmark_vision_backends(), indent=2))
+        else:
+            print(json.dumps({
+                "ok": True,
+                "input": _run_input_bench(),
+                "capture": benchmark_capture_configs(),
+                "vision": benchmark_vision_backends(),
+            }, indent=2))
         return 0
 
     return 2

@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
-"""Raw Linux evdev push-to-talk daemon for t3-chan.
+"""Raw Linux evdev push-to-talk & accessibility type-to-talk keybind daemon for t3-chan.
 
-Watches the configured mouse/keyboard evdev device(s) so hold-to-talk fires
-`t3-chan start` on press and `t3-chan stop` on release (with micro-switch
-release debounce).
+Watches configured mouse/keyboard evdev device(s) so:
+  - Hold-to-talk fires `t3-chan start` on press and `t3-chan stop` on release
+    (with micro-switch release debounce).
+  - Accessibility Type-to-Talk keybind (e.g. `TYPE_COMBO="super+shift+t"` or a
+    single key/button via `t3-chan probe --type`) opens `t3-chan type` so users
+    who cannot speak (or prefer typing) get the full t3-chan workflow.
 
-Run `t3-chan-ptt --probe` (or `t3-chan probe`) to interactively pick any mouse
-button or key and save both the button and device to ~/.config/t3-chan/config.
+Run `t3-chan probe` to pick your PTT button, or `t3-chan probe --type` to pick
+your Type-to-Talk accessibility keybind.
 """
+from __future__ import annotations
+
 import argparse
 import glob
 import os
@@ -19,7 +24,7 @@ import subprocess
 import sys
 import time
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 XDG_CONFIG = os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config"))
 CONFIG_FILE = os.environ.get(
@@ -50,6 +55,107 @@ BTN_NAMES = {
     281: "BTN_281",
     282: "BTN_282",
 }
+
+# Standard Linux input-event-codes.h keycodes for modifier & combo parsing
+MODIFIER_CODES: dict[int, str] = {
+    29: "ctrl",    # KEY_LEFTCTRL
+    97: "ctrl",    # KEY_RIGHTCTRL
+    42: "shift",   # KEY_LEFTSHIFT
+    54: "shift",   # KEY_RIGHTSHIFT
+    56: "alt",     # KEY_LEFTALT
+    100: "alt",    # KEY_RIGHTALT
+    125: "super",  # KEY_LEFTMETA
+    126: "super",  # KEY_RIGHTMETA
+}
+
+MODIFIER_ALIASES: dict[str, str] = {
+    "ctrl": "ctrl",
+    "control": "ctrl",
+    "shift": "shift",
+    "alt": "alt",
+    "meta": "super",
+    "super": "super",
+    "win": "super",
+    "mod": "super",
+    "cmd": "super",
+}
+
+KEY_NAME_TO_CODE: dict[str, int] = {
+    "esc": 1, "1": 2, "2": 3, "3": 4, "4": 5, "5": 6, "6": 7, "7": 8, "8": 9, "9": 10, "0": 11,
+    "minus": 12, "equal": 13, "backspace": 14, "tab": 15,
+    "q": 16, "w": 17, "e": 18, "r": 19, "t": 20, "y": 21, "u": 22, "i": 23, "o": 24, "p": 25,
+    "enter": 28, "a": 30, "s": 31, "d": 32, "f": 33, "g": 34, "h": 35, "j": 36, "k": 37, "l": 38,
+    "grave": 41, "z": 44, "x": 45, "c": 46, "v": 47, "b": 48, "n": 49, "m": 50,
+    "space": 57, "capslock": 58,
+    "f1": 59, "f2": 60, "f3": 61, "f4": 62, "f5": 63, "f6": 64, "f7": 65, "f8": 66, "f9": 67, "f10": 68,
+    "f11": 87, "f12": 88, "pause": 119, "insert": 110, "home": 102, "end": 107,
+    "btn_middle": 274, "btn_side": 275, "btn_extra": 276,
+}
+CODE_TO_KEY_NAME: dict[int, str] = {v: k.upper() for k, v in KEY_NAME_TO_CODE.items()}
+CODE_TO_KEY_NAME.update(BTN_NAMES)
+
+
+def parse_type_combo(combo_str: str) -> tuple[frozenset[str], int, str]:
+    """Parse a human-readable keybind combo like 'super+shift+t' or 'f9' into (mods, keycode, label)."""
+    raw = combo_str.strip()
+    if not raw:
+        return (frozenset(), 0, "")
+    parts = [p.strip().lower() for p in re.split(r"[+\s]+", raw) if p.strip()]
+    mods: set[str] = set()
+    keycode = 0
+    trigger_label = ""
+    for p in parts:
+        if p in MODIFIER_ALIASES:
+            mods.add(MODIFIER_ALIASES[p])
+        elif p in KEY_NAME_TO_CODE:
+            keycode = KEY_NAME_TO_CODE[p]
+            trigger_label = p.upper()
+        elif p.isdigit():
+            keycode = int(p)
+            trigger_label = CODE_TO_KEY_NAME.get(keycode, f"code {keycode}")
+        else:
+            raise ValueError(f"Unknown key in TYPE_COMBO '{combo_str}': '{p}'")
+    if keycode <= 0:
+        raise ValueError(f"TYPE_COMBO '{combo_str}' must include a non-modifier trigger key")
+    mod_part = "+".join(m.capitalize() for m in sorted(mods))
+    label = f"{mod_part}+{trigger_label}" if mod_part else trigger_label
+    return (frozenset(mods), keycode, label)
+
+
+def resolve_type_binding(cfg: dict[str, str]) -> tuple[bool, frozenset[str], int, str]:
+    """Return `(enabled, required_mods, keycode, label)` for accessibility type-to-talk."""
+    enabled_str = os.environ.get("TYPE_INPUT_ENABLED", cfg.get("TYPE_INPUT_ENABLED", "1")).strip()
+    if enabled_str in ("0", "false", "no", "off"):
+        return (False, frozenset(), 0, "")
+
+    combo = (os.environ.get("TYPE_COMBO") or cfg.get("TYPE_COMBO", "")).strip()
+    if combo:
+        try:
+            mods, code, label = parse_type_combo(combo)
+            return (code > 0, mods, code, label)
+        except ValueError as e:
+            log(f"WARNING: {e}")
+
+    raw_code = (os.environ.get("TYPE_KEYCODE") or cfg.get("TYPE_KEYCODE", "0")).strip()
+    try:
+        code = int(raw_code) if raw_code else 0
+    except ValueError:
+        code = 0
+    if code <= 0:
+        return (False, frozenset(), 0, "")
+
+    raw_mods = (os.environ.get("TYPE_MODIFIERS") or cfg.get("TYPE_MODIFIERS", "")).strip()
+    mods_set: set[str] = set()
+    if raw_mods:
+        for tok in re.split(r"[+,\s]+", raw_mods.lower()):
+            if tok in MODIFIER_ALIASES:
+                mods_set.add(MODIFIER_ALIASES[tok])
+    label = (os.environ.get("TYPE_KEYNAME") or cfg.get("TYPE_KEYNAME", "")).strip()
+    if not label:
+        klabel = CODE_TO_KEY_NAME.get(code, f"code {code}")
+        mod_part = "+".join(m.capitalize() for m in sorted(mods_set))
+        label = f"{mod_part}+{klabel}" if mod_part else klabel
+    return (True, frozenset(mods_set), code, label)
 
 
 def load_config() -> dict[str, str]:
@@ -99,12 +205,26 @@ def find_stable_by_id(event_path: str) -> str:
     return ""
 
 
-def resolve_devices(cfg: dict[str, str]) -> list[str]:
-    explicit = os.environ.get("PTT_DEVICE") or cfg.get("PTT_DEVICE", "")
+def _add_keyboard_devices(add_fn, cfg: dict[str, str]) -> None:
+    explicit = (os.environ.get("TYPE_DEVICE") or cfg.get("TYPE_DEVICE", "")).strip()
     if explicit and os.path.exists(explicit):
-        return [os.path.realpath(explicit)]
+        add_fn(explicit)
+        return
+    added_any = False
+    for path in sorted(glob.glob("/dev/input/by-id/*event-kbd")):
+        name = device_sysfs_name(os.path.realpath(path)).lower()
+        if "t3-chan" in name or "uinput" in name:
+            continue
+        add_fn(path)
+        added_any = True
+    if not added_any:
+        for path in sorted(glob.glob("/dev/input/event*")):
+            name = device_sysfs_name(path).lower()
+            if any(tok in name for tok in ("keyboard", "kbd", "at translated set")) and "t3-chan" not in name:
+                add_fn(path)
 
-    match = (os.environ.get("PTT_MATCH") or cfg.get("PTT_MATCH", "")).strip()
+
+def resolve_devices(cfg: dict[str, str], include_keyboards: bool = False) -> list[str]:
     found: list[str] = []
     seen: set[str] = set()
 
@@ -114,57 +234,54 @@ def resolve_devices(cfg: dict[str, str]) -> list[str]:
             seen.add(rp)
             found.append(rp)
 
-    if match:
-        low = match.lower()
-        for pattern in ("/dev/input/by-id/*event-mouse", "/dev/input/by-id/*event-kbd", "/dev/input/by-id/*event*"):
-            for path in sorted(glob.glob(pattern)):
-                if low in os.path.basename(path).lower():
+    explicit = os.environ.get("PTT_DEVICE") or cfg.get("PTT_DEVICE", "")
+    if explicit and os.path.exists(explicit):
+        add(explicit)
+    else:
+        match = (os.environ.get("PTT_MATCH") or cfg.get("PTT_MATCH", "")).strip()
+        if match:
+            low = match.lower()
+            for pattern in ("/dev/input/by-id/*event-mouse", "/dev/input/by-id/*event-kbd", "/dev/input/by-id/*event*"):
+                for path in sorted(glob.glob(pattern)):
+                    if low in os.path.basename(path).lower():
+                        add(path)
+            for path in sorted(glob.glob("/dev/input/event*")):
+                if low in device_sysfs_name(path).lower():
                     add(path)
-        for path in sorted(glob.glob("/dev/input/event*")):
-            if low in device_sysfs_name(path).lower():
+        else:
+            # Auto-detect: listen to all readable by-id mouse devices (ignoring virtual uinput devices)
+            for path in sorted(glob.glob("/dev/input/by-id/*event-mouse")):
+                name = device_sysfs_name(os.path.realpath(path)).lower()
+                if "t3-chan" in name or "uinput" in name:
+                    continue
                 add(path)
-        return found
+            if not found:
+                for path in sorted(glob.glob("/dev/input/event*")):
+                    name = device_sysfs_name(path).lower()
+                    if any(tok in name for tok in ("mouse", "pointer", "trackball", "touchpad")) and "t3-chan" not in name:
+                        add(path)
 
-    # Auto-detect: listen to all readable by-id mouse devices (ignoring virtual uinput devices)
-    for path in sorted(glob.glob("/dev/input/by-id/*event-mouse")):
-        name = device_sysfs_name(os.path.realpath(path)).lower()
-        if "t3-chan" in name or "uinput" in name:
-            continue
-        add(path)
-    if found:
-        return found
+    if include_keyboards:
+        _add_keyboard_devices(add, cfg)
 
-    # Fallback: any readable event device whose name looks like a mouse
-    for path in sorted(glob.glob("/dev/input/event*")):
-        name = device_sysfs_name(path).lower()
-        if any(tok in name for tok in ("mouse", "pointer", "trackball", "touchpad")) and "t3-chan" not in name:
-            add(path)
     return found
 
 
-def update_config_button(keycode: int, keyname: str, device_name: str, stable_path: str) -> None:
+def _set_config_vars(updates: dict[str, str]) -> None:
     try:
         with open(CONFIG_FILE) as f:
             content = f.read()
     except OSError:
         content = ""
 
-    def set_var(text: str, var: str, val: str) -> str:
+    for var, val in updates.items():
         pat = re.compile(rf"^{re.escape(var)}=.*$", re.MULTILINE)
         line = f"{var}={val}"
-        if pat.search(text):
-            return pat.sub(line, text, count=1)
-        sep = "\n" if text.strip() else ""
-        return text.rstrip("\n") + sep + line + "\n"
-
-    content = set_var(content, "PTT_KEYCODE", str(keycode))
-    content = set_var(content, "PTT_KEYNAME", shlex.quote(keyname))
-    if stable_path:
-        content = set_var(content, "PTT_DEVICE", shlex.quote(stable_path))
-        content = set_var(content, "PTT_MATCH", shlex.quote(device_name))
-    elif device_name and device_name != "?":
-        content = set_var(content, "PTT_DEVICE", '""')
-        content = set_var(content, "PTT_MATCH", shlex.quote(device_name))
+        if pat.search(content):
+            content = pat.sub(line, content, count=1)
+        else:
+            sep = "\n" if content.strip() else ""
+            content = content.rstrip("\n") + sep + line + "\n"
 
     os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
     tmp = f"{CONFIG_FILE}.tmp.{os.getpid()}"
@@ -172,11 +289,51 @@ def update_config_button(keycode: int, keyname: str, device_name: str, stable_pa
         f.write(content)
     os.replace(tmp, CONFIG_FILE)
 
+
+def update_config_button(keycode: int, keyname: str, device_name: str, stable_path: str) -> None:
+    updates = {
+        "PTT_KEYCODE": str(keycode),
+        "PTT_KEYNAME": shlex.quote(keyname),
+    }
+    if stable_path:
+        updates["PTT_DEVICE"] = shlex.quote(stable_path)
+        updates["PTT_MATCH"] = shlex.quote(device_name)
+    elif device_name and device_name != "?":
+        updates["PTT_DEVICE"] = '""'
+        updates["PTT_MATCH"] = shlex.quote(device_name)
+
+    _set_config_vars(updates)
     print(f"\nSaved to {CONFIG_FILE}:")
     print(f"  PTT_KEYCODE={keycode} ({keyname})")
     if stable_path:
         print(f"  PTT_DEVICE={stable_path}")
     print(f"  PTT_MATCH={device_name}")
+    print("Restart the daemon to apply:  systemctl --user restart t3-chan-ptt")
+
+
+def update_config_type_keybind(
+    keycode: int,
+    modifiers: frozenset[str],
+    keyname: str,
+    device_name: str,
+    stable_path: str,
+) -> None:
+    mods_str = "+".join(sorted(modifiers))
+    updates = {
+        "TYPE_INPUT_ENABLED": "1",
+        "TYPE_KEYCODE": str(keycode),
+        "TYPE_MODIFIERS": shlex.quote(mods_str),
+        "TYPE_COMBO": '""',
+        "TYPE_KEYNAME": shlex.quote(keyname),
+    }
+    if stable_path:
+        updates["TYPE_DEVICE"] = shlex.quote(stable_path)
+    _set_config_vars(updates)
+    print(f"\nSaved accessibility Type-to-Talk keybind to {CONFIG_FILE}:")
+    print(f"  TYPE_KEYNAME={keyname} (code={keycode}, modifiers='{mods_str}')")
+    if stable_path:
+        print(f"  TYPE_DEVICE={stable_path}")
+    print(f"  Device: {device_name}")
     print("Restart the daemon to apply:  systemctl --user restart t3-chan-ptt")
 
 
@@ -194,7 +351,7 @@ def list_devices() -> None:
         print(f"[{status:7s}] {path:18s}  {name}{extra}")
 
 
-def run_probe() -> None:
+def run_probe(mode: str = "ptt") -> None:
     devs = []
     for path in sorted(glob.glob("/dev/input/event*")):
         try:
@@ -215,7 +372,11 @@ def run_probe() -> None:
         )
         sys.exit(1)
 
-    print("Press the mouse button or key you want for t3-chan push-to-talk (Ctrl+C to cancel)...")
+    if mode == "type":
+        print("Press the key or key combo (e.g. Super+Shift+T or F9) for Type-to-Talk accessibility (Ctrl+C to cancel)...")
+    else:
+        print("Press the mouse button or key you want for t3-chan push-to-talk (Ctrl+C to cancel)...")
+
     sel = selectors.DefaultSelector()
     fds: dict[int, tuple[str, str]] = {}
     for path, name in devs:
@@ -227,6 +388,7 @@ def run_probe() -> None:
             pass
 
     picked = None
+    held_mods: set[str] = set()
     try:
         while picked is None:
             for key, _ in sel.select():
@@ -234,15 +396,26 @@ def run_probe() -> None:
                 data = os.read(key.fileobj, EVENT_SIZE * 16)
                 for off in range(0, len(data) - EVENT_SIZE + 1, EVENT_SIZE):
                     _, _, etype, code, value = struct.unpack(EVENT_FMT, data[off : off + EVENT_SIZE])
-                    if etype == EV_KEY and value == KEY_DOWN:
+                    if etype != EV_KEY:
+                        continue
+                    if mode == "type" and code in MODIFIER_CODES:
+                        if value == KEY_DOWN:
+                            held_mods.add(MODIFIER_CODES[code])
+                        elif value == KEY_UP:
+                            held_mods.discard(MODIFIER_CODES[code])
+                        continue
+                    if value == KEY_DOWN:
                         if code in (272, 273):
                             continue
-                        label = BTN_NAMES.get(code, f"code {code}")
+                        base_label = CODE_TO_KEY_NAME.get(code, f"code {code}")
+                        mods_snap = frozenset(held_mods) if mode == "type" else frozenset()
+                        mod_prefix = "+".join(m.capitalize() for m in sorted(mods_snap))
+                        label = f"{mod_prefix}+{base_label}" if mod_prefix else base_label
                         stable = find_stable_by_id(path)
                         print(f"\nDetected: {label} (code {code}) on {path} [{name}]")
                         if stable:
                             print(f"Stable path: {stable}")
-                        picked = (code, label, name, stable)
+                        picked = (code, mods_snap, label, name, stable)
                         break
     except KeyboardInterrupt:
         print("\nCancelled.")
@@ -256,9 +429,13 @@ def run_probe() -> None:
                 pass
 
     if picked:
-        ans = input(f"Save {picked[1]} (code {picked[0]}) on [{picked[2]}] to {CONFIG_FILE}? [Y/n] ").strip().lower()
+        code, mods_snap, label, name, stable = picked
+        ans = input(f"Save {label} (code {code}) on [{name}] to {CONFIG_FILE}? [Y/n] ").strip().lower()
         if ans in ("", "y", "yes"):
-            update_config_button(*picked)
+            if mode == "type":
+                update_config_type_keybind(code, mods_snap, label, name, stable)
+            else:
+                update_config_button(code, label, name, stable)
 
 
 def fire(action: str) -> None:
@@ -270,8 +447,9 @@ def fire(action: str) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="t3-chan evdev push-to-talk daemon")
+    parser = argparse.ArgumentParser(description="t3-chan evdev push-to-talk & accessibility type-to-talk daemon")
     parser.add_argument("--probe", action="store_true", help="Interactively pick a PTT button and save to config")
+    parser.add_argument("--probe-type", action="store_true", help="Interactively pick an accessibility Type-to-Talk keybind")
     parser.add_argument("--list-devices", action="store_true", help="List /dev/input/event* devices and permissions")
     parser.add_argument("--version", action="version", version=f"t3-chan-ptt {VERSION}")
     args = parser.parse_args()
@@ -280,22 +458,30 @@ def main() -> int:
         list_devices()
         return 0
     if args.probe:
-        run_probe()
+        run_probe("ptt")
+        return 0
+    if args.probe_type:
+        run_probe("type")
         return 0
 
     cfg = load_config()
     keycode = int(os.environ.get("PTT_KEYCODE") or cfg.get("PTT_KEYCODE", "275"))
     keyname = os.environ.get("PTT_KEYNAME") or cfg.get("PTT_KEYNAME", BTN_NAMES.get(keycode, f"code {keycode}"))
     debounce_s = float(os.environ.get("PTT_DEBOUNCE_MS") or cfg.get("PTT_DEBOUNCE_MS", "100")) / 1000.0
+    type_enabled, type_mods, type_keycode, type_label = resolve_type_binding(cfg)
 
     holding = False
     release_deadline: float | None = None
+    held_mod_codes: set[int] = set()
+    last_type_fire = 0.0
+
     while True:
-        devices = resolve_devices(cfg)
+        devices = resolve_devices(cfg, include_keyboards=type_enabled)
         if not devices:
             log("No matching input device found yet (run `t3-chan probe` to configure); retrying in 3s...")
             time.sleep(3)
             cfg = load_config()
+            type_enabled, type_mods, type_keycode, type_label = resolve_type_binding(cfg)
             continue
 
         sel = selectors.DefaultSelector()
@@ -315,7 +501,8 @@ def main() -> int:
             continue
 
         dev_summary = ", ".join(f"{p} [{device_sysfs_name(p)}]" for p in open_fds.values())
-        log(f"Listening on {dev_summary} for {keyname} (code {keycode}, debounce {int(debounce_s * 1000)}ms)")
+        extra_type = f" | Type-to-Talk: {type_label} (code {type_keycode})" if type_enabled else ""
+        log(f"Listening on {dev_summary} for {keyname} (code {keycode}, debounce {int(debounce_s * 1000)}ms){extra_type}")
 
         try:
             while True:
@@ -336,20 +523,38 @@ def main() -> int:
                         continue
                     for off in range(0, len(data) - EVENT_SIZE + 1, EVENT_SIZE):
                         _, _, etype, code, value = struct.unpack(EVENT_FMT, data[off : off + EVENT_SIZE])
-                        if etype != EV_KEY or code != keycode:
+                        if etype != EV_KEY:
                             continue
-                        if value == KEY_DOWN:
-                            if release_deadline is not None:
-                                release_deadline = None
-                            elif not holding:
-                                holding = True
-                                fire("start")
-                        elif value == KEY_UP and holding and release_deadline is None:
-                            if debounce_s > 0:
-                                release_deadline = time.monotonic() + debounce_s
-                            else:
-                                holding = False
-                                fire("stop")
+
+                        # Track modifier state for accessibility Type-to-Talk combos
+                        if code in MODIFIER_CODES:
+                            if value == KEY_DOWN:
+                                held_mod_codes.add(code)
+                            elif value == KEY_UP:
+                                held_mod_codes.discard(code)
+
+                        # Accessibility Type-to-Talk trigger
+                        if type_enabled and code == type_keycode and value == KEY_DOWN:
+                            active_mods = frozenset(MODIFIER_CODES[c] for c in held_mod_codes if c in MODIFIER_CODES)
+                            now = time.monotonic()
+                            if (not type_mods or type_mods.issubset(active_mods)) and (now - last_type_fire) >= 0.35:
+                                last_type_fire = now
+                                fire("type")
+
+                        # Push-to-Talk trigger
+                        if code == keycode:
+                            if value == KEY_DOWN:
+                                if release_deadline is not None:
+                                    release_deadline = None
+                                elif not holding:
+                                    holding = True
+                                    fire("start")
+                            elif value == KEY_UP and holding and release_deadline is None:
+                                if debounce_s > 0:
+                                    release_deadline = time.monotonic() + debounce_s
+                                else:
+                                    holding = False
+                                    fire("stop")
         except KeyboardInterrupt:
             log("Exiting.")
             sel.close()
@@ -360,6 +565,7 @@ def main() -> int:
             log(f"Device disconnected ({e}); waiting to reconnect...")
             holding = False
             release_deadline = None
+            held_mod_codes.clear()
             sel.close()
             for fd in open_fds:
                 try:

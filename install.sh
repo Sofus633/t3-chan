@@ -134,7 +134,7 @@ detect_compositor() {
 do_uninstall() {
     info "Uninstalling t3-chan from $BIN_DIR..."
     if [[ $DO_SYSTEMD -eq 1 ]]; then
-        for svc in t3-chan-ptt.service t3-chan-bubble.service t3-chan-control.service waifuland.service; do
+        for svc in t3-chan-ptt.service t3-chan-bubble.service t3-chan-draw.service t3-chan-control.service waifuland.service; do
             if command -v systemctl >/dev/null 2>&1; then
                 run systemctl --user disable --now "$svc" 2>/dev/null || true
             fi
@@ -144,7 +144,7 @@ do_uninstall() {
             run systemctl --user daemon-reload 2>/dev/null || true
         fi
     fi
-    for b in t3-chan t3-chan-ptt t3-chan-tts t3-chan-bubble t3-chan-control t3-chan-doctor t3-voice t3-voice-ptt t3-voice-tts t3-voice-bubble waifuland waifuland-ctl; do
+    for b in t3-chan t3-chan-ptt t3-chan-tts t3-chan-bubble t3-chan-draw t3-chan-control t3-chan-doctor t3-voice t3-voice-ptt t3-voice-tts t3-voice-bubble waifuland waifuland-ctl; do
         run rm -f "$BIN_DIR/$b"
     done
     ok "Removed t3-chan binaries$([[ $DO_SYSTEMD -eq 1 ]] && echo ' and systemd services')."
@@ -302,6 +302,15 @@ install_avatar() {
     [[ $COMPAT_SYMLINKS -eq 1 ]] && run ln -sf "$BIN_DIR/t3-chan-bubble" "$BIN_DIR/t3-voice-bubble"
     ok "t3-chan-bubble installed"
 
+    if [[ $DO_CONTROL -eq 1 && -d "$REPO_DIR/draw" ]]; then
+        info "Building Wayland screen draw overlay (t3-chan-draw)..."
+        run make -C "$REPO_DIR/draw" clean
+        run make -C "$REPO_DIR/draw"
+        run install -Dm755 "$REPO_DIR/draw/t3-chan-draw" "$BIN_DIR/t3-chan-draw"
+        run make -C "$REPO_DIR/draw" clean
+        ok "t3-chan-draw installed"
+    fi
+
     if [[ $ACCEPT_LIVE2D_EULA -ne 1 ]]; then
         if [[ $NON_INTERACTIVE -eq 1 ]]; then
             warn "Skipping Waifuland Live2D download in --yes mode without --accept-live2d-eula."
@@ -374,6 +383,9 @@ install_systemd() {
     fi
     if [[ $DO_AVATAR -eq 1 ]]; then
         install_unit t3-chan-bubble.service
+        if [[ $DO_CONTROL -eq 1 && -f "$REPO_DIR/systemd/t3-chan-draw.service" ]]; then
+            install_unit t3-chan-draw.service
+        fi
         if [[ -x "$BIN_DIR/waifuland" || $DRY_RUN -eq 1 ]]; then
             install_unit waifuland.service
         fi

@@ -12,6 +12,8 @@ However, if you bind a mouse thumb button (`BTN_SIDE` / `MouseBack` or `BTN_EXTR
 binds {
     MouseBack    repeat=false allow-inhibiting=false hotkey-overlay-title=null { spawn "/usr/bin/true"; }
     MouseForward repeat=false allow-inhibiting=false hotkey-overlay-title=null { spawn "/usr/bin/true"; }
+    // Optional: Accessibility Type-to-Talk prompt keybind (for non-speaking / quiet use)
+    Mod+Shift+T  repeat=false { spawn "t3-chan" "type"; }
 }
 ```
 
@@ -24,6 +26,8 @@ binds {
 ```ini
 # Swallow mouse side button (275 = BTN_SIDE, 276 = BTN_EXTRA)
 bind = , mouse:275, exec, true
+# Optional: Accessibility Type-to-Talk prompt keybind
+bind = SUPER SHIFT, T, exec, t3-chan type
 ```
 
 Hyprland supports `wlr-layer-shell` natively.
@@ -35,6 +39,8 @@ Hyprland supports `wlr-layer-shell` natively.
 ```ini
 # Swallow mouse side button (button8 = Back, button9 = Forward)
 bindsym --whole-window button8 nop
+# Optional: Accessibility Type-to-Talk prompt keybind
+bindsym $mod+Shift+t exec t3-chan type
 ```
 
 Sway supports `wlr-layer-shell` natively.

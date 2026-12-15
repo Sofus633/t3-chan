@@ -60,7 +60,7 @@ TTS_MAX_CHARS=1200
 
 # Optional instant acknowledgement phrase spoken while T3 thinks.
 TTS_ACK_ENABLED=1
-# Optional local OpenAI-compatible endpoint (e.g. Ollama / llama-server) for dynamic acks.
+# Optional local chat-completions HTTP endpoint (e.g. Ollama / llama-server) for dynamic acks.
 # Leave empty to use built-in zero-latency phrase fallbacks.
 TTS_ACK_LLM_URL=""
 TTS_ACK_LLM_MODEL=""
@@ -75,14 +75,41 @@ AVATAR_AUTO_HIDE=1
 AVATAR_HIDE_DELAY=4
 BUBBLE_ENABLED=1
 
-# ── Pilot Desktop Control (Low-Latency /dev/uinput + Vision Loop) ─────────
+# ── Pilot Desktop Control (Low-Latency /dev/uinput + Draw Overlay + Vision Loop)
 # Set CONTROL_ENABLED=0 to disable voice-triggered desktop control.
 CONTROL_ENABLED=1
-# Vision planner backend for `t3-chan control run`: auto, openai, gemini, t3, or mock.
+# Vision planner backend for `t3-chan control run`: auto, local, http, ollama, stream, or t3.
+# `auto` prioritizes a running local server (Ollama/llama-server/vLLM), then T3_CHAN_VISION_URL, then `t3`.
 T3_CHAN_VISION_BACKEND="auto"
-# Optional OpenAI-compatible Vision API endpoint (e.g. local llama-server / Ollama / vLLM).
+# Optional local or external chat-completions Vision API endpoint (e.g. http://127.0.0.1:8080/v1/chat/completions).
 T3_CHAN_VISION_URL=""
-# Optional vision model name (defaults to gpt-4o-mini for OpenAI, gemini-2.5-flash for Gemini).
+# Optional vision model name (e.g. qwen2.5vl:3b for Ollama, qwen2.5-vl for llama-server).
 T3_CHAN_VISION_MODEL=""
+# Capture defaults (1024px JPEG q=75 via BOX downscaling balances speed, token count, and text accuracy).
+T3_CHAN_CAPTURE_WIDTH=1024
+T3_CHAN_CAPTURE_QUALITY=75
+# Stream backend tuning (`--backend stream` or T3_CHAN_VISION_MODE="stream"): frames | video
+T3_CHAN_VISION_MODE=""
+T3_CHAN_VISION_STREAM_FORMAT="frames"
+T3_CHAN_STREAM_FPS=2.0
+T3_CHAN_STREAM_FRAMES=3
 # Safety guardrail: maximum Observe->Plan->Act steps per autonomous goal.
 CONTROL_MAX_STEPS=15
+
+# ── Accessibility: Type-to-Talk Keybind (for non-speaking / quiet use) ──────
+# Enable a global keybind in `t3-chan-ptt` that opens a quick typing prompt (`t3-chan type`).
+# You can also bind `t3-chan type` directly in your compositor (see docs/COMPOSITORS.md).
+TYPE_INPUT_ENABLED=1
+# Human-readable shortcut combo (e.g. "super+shift+t", "ctrl+alt+t", "f9") OR run `t3-chan probe --type`.
+TYPE_COMBO=""
+TYPE_KEYCODE=0
+TYPE_MODIFIERS=""
+TYPE_KEYNAME=""
+TYPE_DEVICE=""
+# Prompt UI backend: auto, fuzzel, wofi, rofi, bemenu, tofi, zenity, kdialog, gtk, dmenu, tty.
+TYPE_PROMPT_BACKEND="auto"
+# Keep recent typed phrases for quick re-selection (helpful for frequent AAC phrases).
+TYPE_PROMPT_HISTORY=1
+# Set to 1 to also speak typed messages aloud with Kokoro TTS before sending to T3 Code.
+# (You can always prefix any typed message with `say: ...` or `speak: ...` for instant AAC speech.)
+TYPE_SPEAK_INPUT=0

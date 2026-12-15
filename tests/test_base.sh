@@ -82,15 +82,20 @@ else
     fail "uninstall exited non-zero"
 fi
 
-# 6. C speech bubble build test (when wayland-scanner + pkg-config available)
+# 6. C speech bubble & draw overlay build tests (when wayland-scanner + pkg-config available)
 if command -v wayland-scanner >/dev/null 2>&1 && pkg-config --exists wayland-client cairo pangocairo wayland-protocols 2>/dev/null; then
     if make -C "$REPO_DIR/bubble" clean >/dev/null && make -C "$REPO_DIR/bubble" >/dev/null && "$REPO_DIR/bubble/t3-chan-bubble" --version | grep -q "t3-chan-bubble" && make -C "$REPO_DIR/bubble" clean >/dev/null; then
         ok "t3-chan-bubble builds cleanly with zero errors"
     else
         fail "t3-chan-bubble build failed"
     fi
+    if make -C "$REPO_DIR/draw" clean >/dev/null && make -C "$REPO_DIR/draw" >/dev/null && "$REPO_DIR/draw/t3-chan-draw" --version | grep -q "t3-chan-draw" && make -C "$REPO_DIR/draw" clean >/dev/null; then
+        ok "t3-chan-draw builds cleanly with zero errors"
+    else
+        fail "t3-chan-draw build failed"
+    fi
 else
-    echo "[SKIP] Wayland/Cairo dev libs not present; skipping C bubble compile test"
+    echo "[SKIP] Wayland/Cairo dev libs not present; skipping C overlay compile tests"
 fi
 
 # 7. Python unit tests for voice command parsing & portability
@@ -105,7 +110,7 @@ ok "unit assertions on bin/t3-chan"
 
 # 8. Strict PII / personal-path leak scan across repository files
 LEAK_HITS=$(grep -rnE '/home/[a-zA-Z0-9._-]+/|/mnt/[a-zA-Z0-9._-]+|[a-zA-Z0-9._%+-]+@(gmail|proton|hotmail|outlook)\.[a-z]+|mcp:[0-9a-f]{8}-[0-9a-f]{4}|ghp_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}' \
-    "$REPO_DIR/bin" "$REPO_DIR/bubble" "$REPO_DIR/config" "$REPO_DIR/control" "$REPO_DIR/systemd" \
+    "$REPO_DIR/bin" "$REPO_DIR/bubble" "$REPO_DIR/draw" "$REPO_DIR/config" "$REPO_DIR/control" "$REPO_DIR/systemd" \
     "$REPO_DIR/install.sh" "$REPO_DIR/doctor.sh" "$REPO_DIR/README.md" "$REPO_DIR/AGENT_INSTALL.md" "$REPO_DIR/docs" 2>/dev/null || true)
 if [[ -z $LEAK_HITS ]]; then
     ok "zero personal/secret leaks across repository"

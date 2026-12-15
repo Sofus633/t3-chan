@@ -41,6 +41,8 @@ MAIN_TURN_LOCK="$RUN_DIR/main_turn.lock"
 TTS_LOCK="$RUN_DIR/tts.lock"
 TTS_GEN_FILE="$RUN_DIR/tts_gen"
 ACK_HISTORY="$RUN_DIR/ack_history.json"
+TYPE_HISTORY_FILE="$STATE_DIR/type_history"
+TYPE_LOCK_FILE="$RUN_DIR/type_prompt.lock"
 HIDE_GEN_FILE="$RUN_DIR/avatar_hide_gen"
 WAIFULAND_SOCK="$XDG_RUNTIME_DIR/waifuland.sock"
 BUBBLE_SOCK="${T3_CHAN_BUBBLE_SOCK:-$XDG_RUNTIME_DIR/t3-chan-bubble.sock}"
@@ -84,6 +86,14 @@ T3_CHAN_VISION_BACKEND="auto"
 T3_CHAN_VISION_URL=""
 T3_CHAN_VISION_MODEL=""
 CONTROL_MAX_STEPS=15
+TYPE_INPUT_ENABLED=1
+TYPE_KEYCODE=0
+TYPE_MODIFIERS=""
+TYPE_COMBO=""
+TYPE_KEYNAME=""
+TYPE_PROMPT_BACKEND="auto"
+TYPE_PROMPT_HISTORY=1
+TYPE_SPEAK_INPUT=0
 
 [[ -r $CONFIG_FILE ]] && source "$CONFIG_FILE"
 
@@ -235,7 +245,7 @@ try:
 except Exception:
     pass
 
-# 1) Optional local OpenAI-compatible LLM for contextual instant ack
+# 1) Optional local chat-completions HTTP LLM for contextual instant ack
 if url:
     try:
         role_hint = "as a parallel sub-agent " if kind == "subagent" else ""
@@ -1348,14 +1358,340 @@ except Exception:
     fi
 }
 
+type_history_read() {
+    [[ ${TYPE_PROMPT_HISTORY:-1} -eq 1 && -r $TYPE_HISTORY_FILE ]] || return 0
+    cat "$TYPE_HISTORY_FILE"
+}
+
+type_history_append() {
+    local entry="$1"
+    [[ ${TYPE_PROMPT_HISTORY:-1} -eq 1 && -n ${entry//[[:space:]]/} ]] || return 0
+    mkdir -p "$STATE_DIR"
+    python3 - "$TYPE_HISTORY_FILE" "$entry" <<'EOF'
+import os, sys
+path, entry = sys.argv[1], sys.argv[2].replace("\n", " ").strip()
+if not entry:
+    sys.exit(0)
+lines = []
+if os.path.exists(path):
+    try:
+        with open(path, encoding="utf-8", errors="ignore") as f:
+            lines = [l.strip() for l in f if l.strip()]
+    except OSError:
+        lines = []
+lines = [entry] + [l for l in lines if l != entry]
+lines = lines[:30]
+tmp = f"{path}.tmp.{os.getpid()}"
+with open(tmp, "w", encoding="utf-8") as f:
+    f.write("\n".join(lines) + "\n")
+os.replace(tmp, path)
+EOF
+}
+
+prompt_type_gtk() {
+    local prompt_title="$1"
+    local history_file="$2"
+    python3 - "$prompt_title" "$history_file" <<'EOF'
+import os, sys
+
+title = sys.argv[1]
+hist_path = sys.argv[2]
+history = []
+if hist_path and os.path.exists(hist_path):
+    try:
+        with open(hist_path, encoding="utf-8", errors="ignore") as f:
+            history = [l.strip() for l in f if l.strip()]
+    except OSError:
+        pass
+
+try:
+    import gi
+    try:
+        gi.require_version("Gtk", "4.0")
+        from gi.repository import Gtk, Gdk
+        GTK_MAJOR = 4
+    except (ValueError, ImportError):
+        gi.require_version("Gtk", "3.0")
+        from gi.repository import Gtk, Gdk
+        GTK_MAJOR = 3
+except Exception:
+    sys.exit(2)
+
+result = [""]
+hist_idx = [-1]
+
+if GTK_MAJOR == 4:
+    app = Gtk.Application(application_id=f"dev.t3chan.typeprompt.p{os.getpid()}")
+
+    def on_activate(a):
+        win = Gtk.ApplicationWindow(application=a, title=title)
+        win.set_default_size(560, 110)
+        win.set_resizable(False)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.set_margin_top(14)
+        box.set_margin_bottom(14)
+        box.set_margin_start(16)
+        box.set_margin_end(16)
+
+        lbl = Gtk.Label(label=f"{title}  (Enter to send, Esc to cancel, ↑/↓ history)")
+        lbl.set_xalign(0.0)
+        box.append(lbl)
+
+        entry = Gtk.Entry()
+        entry.set_placeholder_text("Type your message (or 'say: ...' to speak aloud)...")
+        entry.set_hexpand(True)
+
+        def on_submit(_w):
+            result[0] = entry.get_text().strip()
+            win.close()
+
+        entry.connect("activate", on_submit)
+
+        kc = Gtk.EventControllerKey()
+        def on_key(_ctrl, keyval, _keycode, _state):
+            if keyval == Gdk.KEY_Escape:
+                result[0] = ""
+                win.close()
+                return True
+            if keyval == Gdk.KEY_Up and history:
+                hist_idx[0] = min(len(history) - 1, hist_idx[0] + 1)
+                entry.set_text(history[hist_idx[0]])
+                entry.set_position(-1)
+                return True
+            if keyval == Gdk.KEY_Down and history:
+                hist_idx[0] -= 1
+                if hist_idx[0] < 0:
+                    hist_idx[0] = -1
+                    entry.set_text("")
+                else:
+                    entry.set_text(history[hist_idx[0]])
+                    entry.set_position(-1)
+                return True
+            return False
+        kc.connect("key-pressed", on_key)
+        entry.add_controller(kc)
+
+        box.append(entry)
+        win.set_child(box)
+        win.present()
+        entry.grab_focus()
+
+    app.connect("activate", on_activate)
+    app.run([])
+else:
+    win = Gtk.Window(title=title)
+    win.set_default_size(560, 100)
+    win.set_position(Gtk.WindowPosition.CENTER)
+    win.set_keep_above(True)
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+    box.set_border_width(14)
+    lbl = Gtk.Label(label=f"{title}  (Enter to send, Esc to cancel)")
+    lbl.set_xalign(0.0)
+    box.pack_start(lbl, False, False, 0)
+    entry = Gtk.Entry()
+    entry.set_placeholder_text("Type your message (or 'say: ...' to speak aloud)...")
+
+    def on_submit(_w):
+        result[0] = entry.get_text().strip()
+        Gtk.main_quit()
+
+    def on_key(_w, ev):
+        if ev.keyval == Gdk.KEY_Escape:
+            result[0] = ""
+            Gtk.main_quit()
+            return True
+        return False
+
+    entry.connect("activate", on_submit)
+    win.connect("key-press-event", on_key)
+    win.connect("destroy", lambda _w: Gtk.main_quit())
+    box.pack_start(entry, False, False, 0)
+    win.add(box)
+    win.show_all()
+    entry.grab_focus()
+    Gtk.main()
+
+if result[0]:
+    print(result[0])
+EOF
+}
+
+prompt_type_input() {
+    local backend="${1:-${TYPE_PROMPT_BACKEND:-auto}}"
+    local prompt_label="${2:-${PERSONA_NAME} > }"
+    local hist_data=""
+    hist_data=$(type_history_read)
+
+    if [[ $backend == "auto" ]]; then
+        if [[ -n ${WAYLAND_DISPLAY:-} || -n ${DISPLAY:-} ]]; then
+            if command -v fuzzel >/dev/null 2>&1 && [[ -n ${WAYLAND_DISPLAY:-} ]]; then
+                backend="fuzzel"
+            elif command -v wofi >/dev/null 2>&1 && [[ -n ${WAYLAND_DISPLAY:-} ]]; then
+                backend="wofi"
+            elif command -v rofi >/dev/null 2>&1; then
+                backend="rofi"
+            elif command -v bemenu >/dev/null 2>&1; then
+                backend="bemenu"
+            elif command -v tofi >/dev/null 2>&1 && [[ -n ${WAYLAND_DISPLAY:-} ]]; then
+                backend="tofi"
+            elif command -v zenity >/dev/null 2>&1; then
+                backend="zenity"
+            elif command -v kdialog >/dev/null 2>&1; then
+                backend="kdialog"
+            elif python3 -c "import gi" >/dev/null 2>&1; then
+                backend="gtk"
+            elif command -v dmenu >/dev/null 2>&1 && [[ -n ${DISPLAY:-} ]]; then
+                backend="dmenu"
+            else
+                backend="tty"
+            fi
+        else
+            backend="tty"
+        fi
+    fi
+
+    case "$backend" in
+        fuzzel)
+            printf '%s\n' "$hist_data" | fuzzel --dmenu --prompt "$prompt_label" --lines 6 2>/dev/null || true
+            ;;
+        wofi)
+            printf '%s\n' "$hist_data" | wofi --dmenu --prompt "$prompt_label" 2>/dev/null || true
+            ;;
+        rofi)
+            printf '%s\n' "$hist_data" | rofi -dmenu -p "$prompt_label" 2>/dev/null || true
+            ;;
+        bemenu)
+            printf '%s\n' "$hist_data" | bemenu -p "$prompt_label" 2>/dev/null || true
+            ;;
+        tofi)
+            printf '%s\n' "$hist_data" | tofi --prompt-text "$prompt_label" 2>/dev/null || true
+            ;;
+        dmenu)
+            printf '%s\n' "$hist_data" | dmenu -p "$prompt_label" 2>/dev/null || true
+            ;;
+        zenity)
+            zenity --entry --title="${PERSONA_NAME} (Type-to-Talk)" --text="Type a message (or 'say: ...' to speak aloud):" 2>/dev/null || true
+            ;;
+        kdialog)
+            kdialog --inputbox "Type a message (or 'say: ...' to speak aloud):" "" --title "${PERSONA_NAME} (Type-to-Talk)" 2>/dev/null || true
+            ;;
+        gtk)
+            prompt_type_gtk "${PERSONA_NAME} — Type-to-Talk" "$TYPE_HISTORY_FILE" 2>/dev/null || true
+            ;;
+        tty)
+            local line=""
+            if [[ -t 0 ]]; then
+                read -r -p "$prompt_label" line || true
+            else
+                IFS= read -r line || true
+            fi
+            printf '%s\n' "$line"
+            ;;
+        *)
+            log "Unknown TYPE_PROMPT_BACKEND: $backend"
+            return 1
+            ;;
+    esac
+}
+
+cmd_type_prompt() {
+    local backend="${TYPE_PROMPT_BACKEND:-auto}"
+    local speak_only=0
+    local custom_prompt=""
+    local direct_text=""
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --backend)
+                backend="${2:-auto}"
+                shift 2
+                ;;
+            --speak-only|--aac)
+                speak_only=1
+                shift
+                ;;
+            --prompt)
+                custom_prompt="${2:-}"
+                shift 2
+                ;;
+            --)
+                shift
+                direct_text="$*"
+                break
+                ;;
+            *)
+                direct_text="${direct_text:+$direct_text }$1"
+                shift
+                ;;
+        esac
+    done
+
+    mkdir -p "$RUN_DIR"
+    exec 7>"$TYPE_LOCK_FILE"
+    if ! flock -n 7; then
+        log "type prompt ignored: already open"
+        return 0
+    fi
+
+    stop_tts
+    avatar_cancel_hide
+    avatar_show_if_enabled
+    bubble_send "USER Typing..." </dev/null >/dev/null 2>&1 6>&- 7>&- 8>&- 9>&- &
+
+    local text="$direct_text"
+    if [[ -z ${text//[[:space:]]/} ]]; then
+        local label="${custom_prompt:-${PERSONA_NAME} > }"
+        text=$(prompt_type_input "$backend" "$label")
+    fi
+
+    # Release prompt lock before dispatching to T3 so user can open another prompt if desired
+    exec 7>&-
+
+    text="${text#"${text%%[![:space:]]*}"}"
+    text="${text%"${text##*[![:space:]]}"}"
+    if [[ -z $text ]]; then
+        bubble_send "HIDE" </dev/null >/dev/null 2>&1 6>&- 8>&- 9>&- &
+        avatar_schedule_hide
+        return 0
+    fi
+
+    log "typed accessibility input (${#text} chars): $text"
+    type_history_append "$text"
+
+    # AAC speak-aloud shortcut: `--speak-only` or prefix `say: ...` / `speak: ...` / `dis: ...`
+    local lower_text="${text,,}"
+    if [[ $speak_only -eq 1 ]]; then
+        bubble_send "USER $text" </dev/null >/dev/null 2>&1 6>&- 8>&- 9>&- &
+        speak "$text"
+        return 0
+    fi
+    if [[ $lower_text =~ ^(say|speak|dis)[[:space:]]*:[[:space:]]*(.+)$ ]]; then
+        local aac_msg="${text#*:}"
+        aac_msg="${aac_msg#"${aac_msg%%[![:space:]]*}"}"
+        if [[ -n $aac_msg ]]; then
+            bubble_send "USER $aac_msg" </dev/null >/dev/null 2>&1 6>&- 8>&- 9>&- &
+            speak "$aac_msg"
+            return 0
+        fi
+    fi
+
+    if [[ ${TYPE_SPEAK_INPUT:-0} -eq 1 ]]; then
+        speak "$text" --no-auto-hide --no-motion
+    fi
+
+    send_to_t3 "$text" 0
+}
+
 usage() {
     cat <<EOF
-t3-chan v$VERSION — Voice & Live2D AI persona bridge for T3 Code
+t3-chan v$VERSION — Voice, Accessibility Type-to-Talk & Live2D AI persona bridge for T3 Code
 
 Usage:
   t3-chan start                  Start recording (interrupts active TTS)
   t3-chan stop                   Stop recording, transcribe, send to T3, speak reply
   t3-chan toggle                 Toggle recording
+  t3-chan type [opts] [text...]  Accessibility Type-to-Talk prompt (press keybind -> type -> send/speak)
+                                 Options: --backend <auto|fuzzel|wofi|rofi|zenity|kdialog|gtk|tty> --speak-only
   t3-chan send <text...>         Send text directly through the voice thread pipeline
   t3-chan subagent <text...>     Run a task in a nested sub-agent inside the active chat
   t3-chan new [project] [msg]    Clear active thread (or immediately start a new one)
@@ -1365,9 +1701,9 @@ Usage:
   t3-chan say <text...>          Speak text using local Kokoro TTS
   t3-chan voice [list|set|preview|pick]
   t3-chan avatar [show|hide|toggle|animate|expr|model|auto-hide|always-on|on|off|bubble|status]
-  t3-chan control <cmd...>       Pilot low-latency mouse/keyboard/vision control (status|move|click|drag|scroll|type|key|screenshot|run|stop|benchmark)
+  t3-chan control <cmd...>       Pilot low-latency mouse/keyboard/draw/vision control (status|move|click|drag|scroll|type|key|draw|screenshot|run|stop|benchmark)
   t3-chan stop-tts               Stop any active TTS playback
-  t3-chan probe                  Interactively pick a mouse button or key for PTT
+  t3-chan probe [--type]         Interactively pick a PTT button (or --type for Type-to-Talk keybind)
   t3-chan --version              Print version
 EOF
 }
@@ -1395,6 +1731,10 @@ case "${1:-status}" in
         else
             start_recording
         fi
+        ;;
+    type|prompt)
+        shift
+        cmd_type_prompt "$@"
         ;;
     send)
         shift
@@ -1457,6 +1797,10 @@ case "${1:-status}" in
         stop_tts
         ;;
     probe)
+        shift
+        if [[ ${1:-} == "--type" || ${1:-} == "type" ]]; then
+            exec "$PTT_BIN" --probe-type
+        fi
         exec "$PTT_BIN" --probe
         ;;
     status)
