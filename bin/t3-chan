@@ -1,0 +1,1324 @@
+#!/usr/bin/env bash
+# t3-chan — Voice & Live2D AI persona assistant bridge for T3 Code on Linux.
+#
+# Records audio on press, transcribes locally with whisper.cpp on release,
+# sends to an active T3 Code conversation (or creates a new one), and speaks
+# the assistant's reply locally with Kokoro-82M ONNX TTS, lip-sync, and
+# Wayland speech bubble captions.
+
+set -uo pipefail
+
+VERSION="1.0.0"
+
+BIN_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+TTS_BIN="${T3_CHAN_TTS_BIN:-$BIN_DIR/t3-chan-tts}"
+PTT_BIN="${T3_CHAN_PTT_BIN:-$BIN_DIR/t3-chan-ptt}"
+
+XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+XDG_DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+XDG_STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
+XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}"
+
+CONFIG_DIR="$XDG_CONFIG_HOME/t3-chan"
+CONFIG_FILE="${T3_CHAN_CONFIG:-$CONFIG_DIR/config}"
+# Graceful fallback if migrating from legacy t3-voice config
+if [[ ! -r $CONFIG_FILE && -r "$XDG_CONFIG_HOME/t3-voice/config" ]]; then
+    CONFIG_FILE="$XDG_CONFIG_HOME/t3-voice/config"
+fi
+
+DATA_DIR="${T3_CHAN_DATA_DIR:-$XDG_DATA_HOME/t3-chan}"
+STATE_DIR="$XDG_STATE_HOME/t3-chan"
+THREAD_FILE="$STATE_DIR/current_thread"
+RUN_DIR="$XDG_RUNTIME_DIR/t3-chan"
+LOG="$RUN_DIR/log"
+REC_PIDFILE="$RUN_DIR/rec.pid"
+REC_WAVFILE="$RUN_DIR/rec.wavpath"
+TTS_PIDFILE="$RUN_DIR/tts.pid"
+LOCK_FILE="$RUN_DIR/transcribe.lock"
+THREAD_INIT_LOCK="$RUN_DIR/thread_init.lock"
+MAIN_TURN_LOCK="$RUN_DIR/main_turn.lock"
+TTS_LOCK="$RUN_DIR/tts.lock"
+TTS_GEN_FILE="$RUN_DIR/tts_gen"
+ACK_HISTORY="$RUN_DIR/ack_history.json"
+HIDE_GEN_FILE="$RUN_DIR/avatar_hide_gen"
+WAIFULAND_SOCK="$XDG_RUNTIME_DIR/waifuland.sock"
+BUBBLE_SOCK="${T3_CHAN_BUBBLE_SOCK:-$XDG_RUNTIME_DIR/t3-chan-bubble.sock}"
+
+# Portable defaults (overridden by ~/.config/t3-chan/config)
+PERSONA_NAME="T3-chan"
+PTT_MATCH=""
+PTT_DEVICE=""
+PTT_KEYCODE=275
+PTT_KEYNAME="BTN_SIDE (Thumb Back)"
+T3_PROJECT="$HOME"
+T3_PROVIDER=""
+T3_MODEL=""
+VOICE_HINT=1
+WHISPER_DIR="$DATA_DIR/whisper.cpp"
+WHISPER_CLI=""
+WHISPER_MODEL="$DATA_DIR/whisper.cpp/models/ggml-small.bin"
+WHISPER_VAD_MODEL="$DATA_DIR/whisper.cpp/models/ggml-silero-v6.2.0.bin"
+WHISPER_LANG="auto"
+WHISPER_MIC=""
+WHISPER_THREADS=0
+WHISPER_AUDIO_CTX=0
+TTS_ENABLED=1
+TTS_LANG="en"
+TTS_VOICE_EN="anime"
+TTS_VOICE_FR="anime_fr"
+TTS_SPEED="1.10"
+TTS_MAX_CHARS=1200
+TTS_ACK_ENABLED=1
+TTS_ACK_LLM_URL=""
+TTS_ACK_LLM_MODEL=""
+TTS_ACK_REASONING_EFFORT=""
+AVATAR_ENABLED=1
+AVATAR_AUTO_HIDE=1
+AVATAR_HIDE_DELAY=4
+BUBBLE_ENABLED=1
+BUSY_DEFAULT_SUBAGENT=0
+
+[[ -r $CONFIG_FILE ]] && source "$CONFIG_FILE"
+
+if [[ ${WHISPER_THREADS:-0} -le 0 ]]; then
+    _cores=$(nproc 2>/dev/null || echo 4)
+    WHISPER_THREADS=$(( _cores > 2 ? _cores - 2 : 1 ))
+fi
+
+T3_BIN="${T3CODE_CLI_PATH:-$HOME/.t3/bin/t3}"
+[[ -x $T3_BIN ]] || T3_BIN="$(command -v t3 || true)"
+
+mkdir -p "$RUN_DIR" "$STATE_DIR"
+
+log() { printf '%s %s\n' "$(date +%T)" "$*" >>"$LOG"; }
+
+notify() {
+    notify-send -a "t3-chan" -h string:x-canonical-private-synchronous:t3-chan -t 3000 "$PERSONA_NAME" "$1" 2>/dev/null || true
+}
+
+resolve_whisper_cli() {
+    if [[ -n ${WHISPER_CLI:-} && -x $WHISPER_CLI ]]; then
+        printf '%s' "$WHISPER_CLI"
+    elif [[ -x "$WHISPER_DIR/build/bin/whisper-cli" ]]; then
+        printf '%s' "$WHISPER_DIR/build/bin/whisper-cli"
+    elif command -v whisper-cli >/dev/null 2>&1; then
+        command -v whisper-cli
+    fi
+}
+
+bump_tts_gen() {
+    local tok="$(date +%s%N)-$$"
+    printf '%s' "$tok" >"$TTS_GEN_FILE"
+    printf '%s' "$tok"
+}
+
+stop_tts() {
+    bump_tts_gen >/dev/null
+    if [[ -f $TTS_PIDFILE ]]; then
+        local tpid
+        tpid=$(cat "$TTS_PIDFILE" 2>/dev/null || true)
+        if [[ -n $tpid ]] && kill -0 "$tpid" 2>/dev/null; then
+            kill -TERM "$tpid" 2>/dev/null || true
+            log "stopped TTS (pid $tpid)"
+        fi
+        rm -f "$TTS_PIDFILE"
+    fi
+}
+
+speak() {
+    [[ -r $CONFIG_FILE ]] && source "$CONFIG_FILE"
+    [[ ${TTS_ENABLED:-1} -eq 1 ]] || return 0
+    local text="$1"
+    shift || true
+    local extra_args=("$@")
+    [[ -n ${text//[[:space:]]/} ]] || return 0
+    local is_ack=0
+    for a in "${extra_args[@]}"; do
+        [[ $a == "--no-auto-hide" ]] && is_ack=1
+    done
+    local my_gen=""
+    my_gen=$(cat "$TTS_GEN_FILE" 2>/dev/null || true)
+    (
+        exec 7>"$TTS_LOCK"
+        flock 7
+        local cur_gen
+        cur_gen=$(cat "$TTS_GEN_FILE" 2>/dev/null || true)
+        if [[ -n $my_gen && $cur_gen != "$my_gen" ]]; then
+            exit 0
+        fi
+        if [[ $is_ack -eq 1 ]]; then
+            recording && exit 0
+        else
+            while recording; do
+                sleep 0.1
+            done
+            cur_gen=$(cat "$TTS_GEN_FILE" 2>/dev/null || true)
+            if [[ -n $my_gen && $cur_gen != "$my_gen" ]]; then
+                exit 0
+            fi
+        fi
+        [[ -r $CONFIG_FILE ]] && source "$CONFIG_FILE"
+        [[ ${TTS_ENABLED:-1} -eq 1 ]] || exit 0
+        T3_CHAN_DATA_DIR="$DATA_DIR" \
+        T3_CHAN_CONFIG="$CONFIG_FILE" \
+        T3_CHAN_BUBBLE_SOCK="$BUBBLE_SOCK" \
+        PERSONA_NAME="$PERSONA_NAME" \
+        TTS_LANG="$TTS_LANG" \
+        TTS_VOICE_EN="$TTS_VOICE_EN" \
+        TTS_VOICE_FR="$TTS_VOICE_FR" \
+        TTS_SPEED="$TTS_SPEED" \
+        TTS_MAX_CHARS="$TTS_MAX_CHARS" \
+            "$TTS_BIN" "${extra_args[@]}" <<<"$text" 2>>"$LOG" 6>&- 7>&- 8>&- 9>&-
+    ) </dev/null >/dev/null 2>&1 6>&- 8>&- 9>&- &
+}
+
+ack_history_append() {
+    local role="$1" text="$2"
+    [[ -n ${text//[[:space:]]/} ]] || return 0
+    python3 - "$ACK_HISTORY" "$role" "$text" <<'EOF' 2>/dev/null || true
+import json, os, sys
+path, role, text = sys.argv[1], sys.argv[2], " ".join(sys.argv[3].split()).strip()
+if not text:
+    sys.exit(0)
+text = text[:180]
+try:
+    with open(path) as f:
+        hist = json.load(f)
+    if not isinstance(hist, list):
+        hist = []
+except Exception:
+    hist = []
+hist.append({"role": role, "content": text})
+hist = hist[-6:]
+tmp = f"{path}.tmp.{os.getpid()}"
+with open(tmp, "w") as f:
+    json.dump(hist, f)
+os.replace(tmp, path)
+EOF
+}
+
+speak_ack() {
+    [[ ${TTS_ENABLED:-1} -eq 1 && ${TTS_ACK_ENABLED:-1} -eq 1 ]] || return 0
+    local kind="$1" raw="$2"
+    (
+        local ack
+        ack=$(python3 - "$kind" "$raw" "${TTS_ACK_LLM_URL:-}" "${TTS_ACK_LLM_MODEL:-}" "$ACK_HISTORY" "$PERSONA_NAME" "${TTS_ACK_REASONING_EFFORT:-}" <<'EOF'
+import json, random, re, sys, urllib.request
+
+kind = sys.argv[1]
+text = " ".join(sys.argv[2].split()).strip()
+url = sys.argv[3].strip()
+model = sys.argv[4].strip()
+hist_path = sys.argv[5]
+persona = sys.argv[6].strip() or "T3-chan"
+reasoning_effort = sys.argv[7].strip()
+if not text:
+    sys.exit(0)
+
+if kind == "new":
+    print("Sure, starting a fresh session!")
+    sys.exit(0)
+
+history = []
+try:
+    with open(hist_path) as f:
+        loaded = json.load(f)
+    if isinstance(loaded, list):
+        history = [m for m in loaded[-6:] if isinstance(m, dict) and m.get("role") in ("user", "assistant") and m.get("content")]
+except Exception:
+    pass
+
+# 1) Optional local OpenAI-compatible LLM for contextual instant ack
+if url:
+    try:
+        role_hint = "as a parallel sub-agent " if kind == "subagent" else ""
+        sys_msg = (
+            f"You are {persona}, about to start working {role_hint}on the user's latest request. "
+            "You have NOT done it yet. Reply with ONE tiny casual 5-to-10-word future-tense phrase "
+            "starting with 'Sure,', 'Got it,', or 'On it,' that mentions the specific thing you are about to do. "
+            "Plain English only, no quotes, no markdown."
+        )
+        ctx_lines = []
+        for m in history[-4:]:
+            who = "User" if m["role"] == "user" else "Assistant"
+            ctx_lines.append(f"{who}: {m['content'][:120]}")
+        user_msg = (("Recent context:\n" + "\n".join(ctx_lines) + "\n\n") if ctx_lines else "") + f"Latest user request: {text[:240]}"
+        body = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": sys_msg},
+                {"role": "user", "content": user_msg},
+            ],
+            "max_tokens": 24,
+            "temperature": 0.4,
+        }
+        if reasoning_effort:
+            body["reasoning_effort"] = reasoning_effort
+        payload = json.dumps(body).encode("utf-8")
+        req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=2.5) as resp:
+            data = json.loads(resp.read())
+        msg = (data.get("choices", [{}])[0].get("message") or {}).get("content", "")
+        msg = " ".join(msg.replace('"', "").replace("*", "").split()).strip()
+        first = re.split(r"(?<=[.!?])\s+", msg, maxsplit=1)[0].strip()
+        if 3 <= len(first) <= 130:
+            print(first)
+            sys.exit(0)
+    except Exception:
+        pass
+
+# 2) Fast zero-latency built-in fallback
+low = text.lower()
+rules = [
+    (r"\bheart\b", ["On it, getting a heart ready!"]),
+    (r"\b(animat|dance|show off|emote|pose)\b", ["Sure, getting an animation ready!"]),
+    (r"\b(status|git|commit|branch)\b", ["Sure, checking the status right now!"]),
+    (r"\b(search|find|look up)\b", ["Sure, searching for that right now!"]),
+    (r"\b(write|create|build|code|script)\b", ["On it, building that for you now!"]),
+    (r"\b(fix|disable|enable|change|update)\b", ["Got it, updating that right now!"]),
+]
+for pat, choices in rules:
+    if re.search(pat, low):
+        print(random.choice(choices))
+        sys.exit(0)
+print("Got it, working on that right now!")
+EOF
+        )
+        ack_history_append "user" "$raw"
+        [[ -n ${ack//[[:space:]]/} ]] || exit 0
+        speak "$ack" --no-auto-hide --thinking-after --no-motion
+    ) </dev/null >/dev/null 2>&1 6>&- 8>&- 9>&- &
+}
+
+get_current_thread() {
+    [[ -r $THREAD_FILE ]] && tr -d '[:space:]' <"$THREAD_FILE" || true
+}
+
+set_current_thread() {
+    local tid="$1"
+    local prev
+    prev=$(get_current_thread)
+    printf '%s\n' "$tid" >"$THREAD_FILE"
+    if [[ $prev != "$tid" ]]; then
+        rm -f "$ACK_HISTORY"
+    fi
+    log "active thread -> $tid"
+}
+
+clear_current_thread() {
+    rm -f "$THREAD_FILE" "$ACK_HISTORY"
+    log "cleared active thread"
+}
+
+recording() {
+    [[ -f $REC_PIDFILE ]] && kill -0 "$(cat "$REC_PIDFILE" 2>/dev/null || echo 0)" 2>/dev/null
+}
+
+avatar_bump_gen() {
+    local tok="$(date +%s%N)-$$"
+    printf '%s' "$tok" >"$HIDE_GEN_FILE"
+    printf '%s' "$tok"
+}
+
+avatar_ensure_running() {
+    [[ -S $WAIFULAND_SOCK ]] && return 0
+    systemctl --user start waifuland.service >/dev/null 2>&1 || true
+    for _ in {1..30}; do
+        [[ -S $WAIFULAND_SOCK ]] && return 0
+        sleep 0.1
+    done
+    [[ -S $WAIFULAND_SOCK ]]
+}
+
+avatar_ipc() {
+    [[ -S $WAIFULAND_SOCK ]] || return 1
+    python3 - "$WAIFULAND_SOCK" "$1" <<'EOF' 2>/dev/null
+import socket, sys
+sock_path, payload = sys.argv[1], sys.argv[2]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(0.5)
+s.connect(sock_path)
+s.sendall(payload.encode() + b"\n")
+buf = b""
+while not buf.endswith(b"\n"):
+    c = s.recv(65536)
+    if not c:
+        break
+    buf += c
+s.close()
+sys.stdout.write(buf.decode(errors="replace"))
+EOF
+}
+
+avatar_is_hidden() {
+    local resp
+    resp=$(avatar_ipc '{"command":"get_status"}') || return 2
+    python3 -c 'import json,sys; d=json.loads(sys.argv[1]); sys.exit(0 if d.get("hidden") is True else 1)' "$resp" 2>/dev/null
+}
+
+avatar_show() {
+    [[ ${AVATAR_ENABLED:-1} -eq 1 ]] || return 0
+    avatar_bump_gen >/dev/null
+    avatar_ensure_running || return 0
+    if avatar_is_hidden; then
+        avatar_ipc '{"command":"toggle_hidden"}' >/dev/null || true
+    fi
+}
+
+bubble_send() {
+    [[ ${BUBBLE_ENABLED:-1} -eq 1 ]] || return 0
+    local line="$1"
+    if [[ ! -S $BUBBLE_SOCK ]]; then
+        systemctl --user start t3-chan-bubble.service >/dev/null 2>&1 || true
+        for _ in {1..15}; do
+            [[ -S $BUBBLE_SOCK ]] && break
+            sleep 0.05
+        done
+    fi
+    [[ -S $BUBBLE_SOCK ]] || return 0
+    python3 - "$BUBBLE_SOCK" "$line" <<'EOF' 2>/dev/null || true
+import socket, sys
+sock_path, msg = sys.argv[1], " ".join(sys.argv[2].splitlines()).strip()
+if msg:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(0.25)
+    s.connect(sock_path)
+    s.sendall((msg + "\n").encode("utf-8", errors="replace"))
+    s.close()
+EOF
+}
+
+bubble_hide() {
+    [[ -S $BUBBLE_SOCK ]] || return 0
+    python3 - "$BUBBLE_SOCK" <<'EOF' 2>/dev/null || true
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(0.25)
+s.connect(sys.argv[1])
+s.sendall(b"HIDE\n")
+s.close()
+EOF
+}
+
+avatar_hide() {
+    bubble_hide
+    [[ -S $WAIFULAND_SOCK ]] || return 0
+    if ! avatar_is_hidden; then
+        avatar_ipc '{"command":"toggle_hidden"}' >/dev/null || true
+    fi
+}
+
+# Safe detached timer: never re-executes this bash script (eliminates in-place edit seek bugs).
+avatar_schedule_hide() {
+    [[ ${AVATAR_ENABLED:-1} -eq 1 && ${AVATAR_AUTO_HIDE:-1} -eq 1 ]] || return 0
+    local delay="${1:-${AVATAR_HIDE_DELAY:-4}}"
+    local tok
+    tok=$(avatar_bump_gen)
+    python3 - "$delay" "$tok" "$HIDE_GEN_FILE" "$REC_PIDFILE" "$TTS_PIDFILE" "$WAIFULAND_SOCK" "$BUBBLE_SOCK" <<'EOF' </dev/null >/dev/null 2>&1 6>&- 7>&- 8>&- 9>&- &
+import os, socket, sys, time
+delay, tok, gen_f, rec_f, tts_f, wsock, bsock = (
+    float(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[7]
+)
+time.sleep(delay)
+try:
+    cur = open(gen_f).read().strip()
+except OSError:
+    cur = ""
+if cur != tok:
+    sys.exit(0)
+for pf in (rec_f, tts_f):
+    try:
+        pid = int(open(pf).read().strip())
+        os.kill(pid, 0)
+        sys.exit(0)
+    except (OSError, ValueError):
+        pass
+
+def send(p, msg):
+    if not os.path.exists(p):
+        return None
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(0.3)
+    try:
+        s.connect(p)
+        s.sendall(msg)
+        return s.recv(4096)
+    except OSError:
+        return None
+    finally:
+        s.close()
+
+send(bsock, b"HIDE\n")
+resp = send(wsock, b'{"command":"get_status"}\n')
+if resp and b'"hidden":false' in resp.replace(b" ", b""):
+    send(wsock, b'{"command":"toggle_hidden"}\n')
+EOF
+}
+
+avatar_react_listen() {
+    [[ ${AVATAR_ENABLED:-1} -eq 1 ]] || return 0
+    avatar_show
+    avatar_ipc '{"command":"set_pose","pose":{"head_z":0.22,"head_y":0.1,"eye_smile":0.35},"duration":10,"fade":0.3}' >/dev/null || true
+}
+
+avatar_react_think() {
+    [[ ${AVATAR_ENABLED:-1} -eq 1 ]] || return 0
+    avatar_ipc '{"command":"set_pose","pose":{"head_z":-0.22,"head_y":0.18,"eye_x":0.35,"eye_y":0.25},"duration":30,"fade":0.4}' >/dev/null || true
+}
+
+start_recording() {
+    stop_tts
+    local wav="$RUN_DIR/rec-$(date +%s%N)-$$.wav"
+    local target_args=()
+    if [[ -n ${WHISPER_MIC:-} ]]; then
+        target_args=(--target "$WHISPER_MIC")
+    fi
+    pw-record --rate 16000 --channels 1 --format s16 "${target_args[@]}" "$wav" \
+        >/dev/null 2>>"$LOG" 8>&- 9>&- &
+    echo $! >"$REC_PIDFILE"
+    printf '%s' "$wav" >"$REC_WAVFILE"
+    log "recording started (pid $(cat "$REC_PIDFILE"), wav $wav)"
+    if [[ ${AVATAR_ENABLED:-1} -eq 1 ]]; then
+        avatar_react_listen </dev/null >/dev/null 2>&1 6>&- 8>&- 9>&- &
+    fi
+    if [[ ${BUBBLE_ENABLED:-1} -eq 1 ]]; then
+        bubble_send "NAME $PERSONA_NAME" </dev/null >/dev/null 2>&1 6>&- 8>&- 9>&- &
+        bubble_send "LISTEN" </dev/null >/dev/null 2>&1 6>&- 8>&- 9>&- &
+    fi
+}
+
+parse_voice_command() {
+    python3 - "$1" <<'EOF'
+import re, sys
+
+text = sys.argv[1].strip()
+lead_en = r"(?:(?:oh|uh|um|well)\s+)*(?:(?:please|hey|ok(?:ay)?)\s*[,:]?\s*)*"
+lead_fr = r"(?:(?:euh|ben|bon)\s+)*(?:(?:s'il\s+te\s+pla[îi]t|ok(?:ay)?|h[ée]y?)\s*[,:]?\s*)*"
+
+sub_pattern = re.compile(
+    r"^(?:"
+    + lead_en +
+    r"(?:(?:run|start|launch|open|spawn|ask|send(?:\s+(?:this|it))?\s+to|in|with|use)\s+(?:a\s+|an\s+|the\s+)?)?"
+    r"sub[\s-]?agents?"
+    r"|"
+    + lead_fr +
+    r"(?:(?:lance|lancer|ouvre|d[ée]marre|envoie\s+(?:[àa]\s+)?|en|avec)\s+(?:un\s+|le\s+)?)?"
+    r"sous[\s-]?agents?"
+    r")(?:\s+(?:to|that|for|pour|de))?[\s,.:;!?-]*(.*)$",
+    re.IGNORECASE,
+)
+m = sub_pattern.match(text)
+if m:
+    print("SUBAGENT")
+    print(m.group(1).strip())
+    sys.exit(0)
+
+queue_pattern = re.compile(
+    r"^(?:"
+    + lead_en + r"(?:queue(?:\s+(?:this|it))?|stack(?:\s+(?:this|it))?|in\s+this\s+thread)"
+    r"|"
+    + lead_fr + r"(?:en\s+file|dans\s+ce\s+fil)"
+    r")[\s,.:;!?-]*(.*)$",
+    re.IGNORECASE,
+)
+m = queue_pattern.match(text)
+if m:
+    print("QUEUE")
+    print(m.group(1).strip())
+    sys.exit(0)
+
+new_pattern = re.compile(
+    r"^(?:"
+    + lead_en +
+    r"(?:open|start|create)?\s*(?:a\s+)?new\s+(?:t3\s+|t\s*3\s+|tea\s+)?(?:session|conversation|thread|chat)"
+    r"|"
+    + lead_fr +
+    r"(?:ouvre|ouvrir|lance|lancer|d[ée]marre|cr[ée]e)?\s*(?:une\s+|un\s+)?nouve(?:lle|au)\s+(?:session|conversation|thread|discussion)(?:\s+t3)?"
+    r")[\s,.:;!?-]*(.*)$",
+    re.IGNORECASE,
+)
+m = new_pattern.match(text)
+if m:
+    print("NEW")
+    print(m.group(1).strip())
+else:
+    print("KEEP")
+    print(text)
+EOF
+}
+
+extract_t3_result() {
+    python3 - "$1" <<'EOF'
+import json, re, sys
+
+raw = sys.argv[1].strip()
+tid = ""
+reply = ""
+
+def walk_for_reply(obj):
+    if isinstance(obj, dict):
+        for k in ("reply", "response", "assistantMessage", "text", "output"):
+            v = obj.get(k)
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+            if isinstance(v, dict) and isinstance(v.get("text"), str):
+                return v["text"].strip()
+        msgs = obj.get("messages")
+        if isinstance(msgs, list):
+            for m in reversed(msgs):
+                if isinstance(m, dict) and m.get("role") == "assistant" and isinstance(m.get("text"), str):
+                    return m["text"].strip()
+    return ""
+
+try:
+    data = json.loads(raw)
+    if isinstance(data, dict):
+        tid = data.get("threadId") or (data.get("thread") or {}).get("threadId") or ""
+        reply = walk_for_reply(data)
+except Exception:
+    m = re.search(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", raw)
+    if m:
+        tid = m.group(0)
+
+print(tid)
+print("---REPLY---")
+print(reply)
+EOF
+}
+
+fetch_latest_assistant_reply() {
+    local tid="$1"
+    local show_json
+    show_json=$("$T3_BIN" thread show "$tid" --messages 6 --json 2>>"$LOG" || true)
+    python3 - "$show_json" <<'EOF'
+import json, sys
+try:
+    d = json.loads(sys.argv[1])
+    for m in reversed(d.get("messages", [])):
+        if m.get("role") == "assistant" and m.get("text"):
+            print(m["text"].strip())
+            break
+except Exception:
+    pass
+EOF
+}
+
+thread_exists() {
+    local tid="$1"
+    [[ -n $tid ]] || return 1
+    local out
+    out=$("$T3_BIN" thread show "$tid" --messages 1 --json 2>/dev/null || true)
+    python3 - "$out" <<'EOF'
+import json, sys
+try:
+    d = json.loads(sys.argv[1])
+    t = d.get("thread") or {}
+    if t.get("threadId") and not t.get("archived"):
+        sys.exit(0)
+except Exception:
+    pass
+sys.exit(1)
+EOF
+}
+
+thread_is_busy() {
+    local tid="$1"
+    if ! flock -n "$MAIN_TURN_LOCK" true 2>/dev/null; then
+        return 0
+    fi
+    [[ -n $tid ]] || return 1
+    local out
+    out=$("$T3_BIN" thread show "$tid" --messages 1 --json 2>/dev/null || true)
+    python3 - "$out" <<'EOF'
+import json, sys
+try:
+    d = json.loads(sys.argv[1])
+    st = ((d.get("thread") or {}).get("status") or "").lower()
+    if st in ("running", "starting", "preparing", "queued", "waiting"):
+        sys.exit(0)
+except Exception:
+    pass
+sys.exit(1)
+EOF
+}
+
+run_subagent() {
+    local task="$1"
+    if [[ -z $T3_BIN ]]; then
+        log "ERROR: t3 CLI not found"
+        notify "Error: t3 CLI not found"
+        return 1
+    fi
+    if [[ -z ${task//[[:space:]]/} ]]; then
+        speak "Tell me what you want the sub-agent to do."
+        return 0
+    fi
+
+    local tid
+    tid=$(get_current_thread)
+    if [[ -n $tid ]] && ! thread_exists "$tid"; then
+        clear_current_thread
+        tid=""
+    fi
+
+    local payload="[Sub-agent request: delegate this to a nested sub-agent inside this chat so no new top-level T3 chat is created. Start with a short one-sentence summary. If multiple sub-agents finish together, merge their findings into one combined summary response instead of separate replies.]"$'\n'"$task"
+
+    if [[ -n $tid ]]; then
+        log "sending nested sub-agent request to active thread $tid: $task"
+        notify "Sub-agent sent to current chat"
+        bubble_send "USER [Sub-agent] $task" </dev/null >/dev/null 2>&1 6>&- 8>&- 9>&- &
+        speak_ack "subagent" "$task"
+        local out="" reply="" rc=0
+        out=$(printf '%s' "$payload" | "$T3_BIN" thread send "$tid" --wait --json - 2>>"$LOG") || rc=$?
+        if [[ $rc -ne 0 ]]; then
+            log "sub-agent send exited with status $rc; skipping stale reply"
+            avatar_schedule_hide
+            return $rc
+        fi
+        reply=$(extract_t3_result "$out" | sed '1,/^---REPLY---$/d')
+        if [[ -z ${reply//[[:space:]]/} ]]; then
+            reply=$(fetch_latest_assistant_reply "$tid")
+        fi
+        log "sub-agent reply (${#reply} chars) in $tid"
+        if [[ -n ${reply//[[:space:]]/} ]]; then
+            ack_history_append "assistant" "$reply"
+            speak "$reply"
+        else
+            avatar_schedule_hide
+        fi
+        return 0
+    fi
+
+    send_to_t3 "$payload" 0
+}
+
+send_to_t3() {
+    local transcript="$1"
+    local force_new="${2:-0}"
+
+    if [[ -z $T3_BIN ]]; then
+        log "ERROR: t3 CLI not found"
+        notify "Error: t3 CLI not found"
+        return 1
+    fi
+
+    local cmd_type rest
+    {
+        IFS= read -r cmd_type
+        IFS= read -r -d '' rest || true
+    } < <(parse_voice_command "$transcript")
+    rest="${rest%$'\n'}"
+
+    if [[ $cmd_type == "SUBAGENT" ]]; then
+        run_subagent "$rest"
+        return $?
+    fi
+
+    if [[ $cmd_type == "QUEUE" ]]; then
+        transcript="$rest"
+        [[ -n ${transcript//[[:space:]]/} ]] || return 0
+    fi
+
+    if [[ $cmd_type == "NEW" ]]; then
+        force_new=1
+        transcript="$rest"
+        clear_current_thread
+        if [[ -z ${transcript//[[:space:]]/} ]]; then
+            notify "New T3 session ready — hold button to talk"
+            speak "Ready for a new T3 session."
+            return 0
+        fi
+    fi
+
+    local tid=""
+    if [[ $force_new -eq 0 ]]; then
+        tid=$(get_current_thread)
+        if [[ -n $tid ]] && ! thread_exists "$tid"; then
+            log "stored thread $tid no longer active; will start a new one"
+            clear_current_thread
+            tid=""
+        fi
+    fi
+
+    if [[ $cmd_type != "QUEUE" && $force_new -eq 0 && ${BUSY_DEFAULT_SUBAGENT:-0} -eq 1 ]]; then
+        if thread_is_busy "$tid"; then
+            log "main thread busy -> routing automatically to parallel sub-agent"
+            run_subagent "$transcript"
+            return $?
+        fi
+    fi
+
+    local out="" reply="" new_tid=""
+    if [[ -z $tid ]]; then
+        exec 8>"$THREAD_INIT_LOCK"
+        flock 8
+        if [[ $force_new -eq 0 ]]; then
+            tid=$(get_current_thread)
+            if [[ -n $tid ]] && ! thread_exists "$tid"; then
+                clear_current_thread
+                tid=""
+            fi
+        fi
+        if [[ -n $tid ]]; then
+            exec 8>&-
+        fi
+    fi
+
+    if [[ -n $tid ]]; then
+        log "sending to existing thread $tid: $transcript"
+        notify "Message sent to T3"
+        speak_ack "main" "$transcript"
+        if [[ ${TTS_ACK_ENABLED:-1} -ne 1 ]]; then
+            avatar_react_think </dev/null >/dev/null 2>&1 6>&- 8>&- 9>&- &
+        fi
+        exec 6>"$MAIN_TURN_LOCK"
+        flock -n 6 || true
+        local rc=0
+        out=$(printf '%s' "$transcript" | "$T3_BIN" thread send "$tid" --wait --json - 2>>"$LOG") || rc=$?
+        exec 6>&-
+        if [[ $rc -ne 0 ]]; then
+            log "thread send exited with status $rc (cancelled/failed); skipping stale reply"
+            avatar_schedule_hide
+            return $rc
+        fi
+        reply=$(extract_t3_result "$out" | sed '1,/^---REPLY---$/d')
+        if [[ -z ${reply//[[:space:]]/} ]]; then
+            reply=$(fetch_latest_assistant_reply "$tid")
+        fi
+    else
+        local payload="$transcript"
+        if [[ ${VOICE_HINT:-1} -eq 1 ]]; then
+            payload+=$'\n\n[Voice mode: always start with a short one-sentence summary first, then brief details if needed. Keep your reply concise and natural for text-to-speech. When asked for a sub-agent, use a nested sub-agent inside this chat—never open a new top-level thread unless explicitly asked for a new session—and if multiple sub-agents finish, merge them into one combined response instead of multiple short replies. If the user asks to open a new T3 session/conversation, launch it with t3_thread_launch and run `t3-chan set <new_thread_id>` so future voice messages go there. If the user asks to change the TTS voice, run `t3-chan voice list` and `t3-chan voice set <name>`. If the user asks about the on-screen anime character, use `t3-chan avatar` (show, hide, model <name>, auto-hide, always-on).]'
+        fi
+        log "starting new thread in $T3_PROJECT: $transcript"
+        notify "Message sent to T3"
+        speak_ack "new" "$transcript"
+        if [[ ${TTS_ACK_ENABLED:-1} -ne 1 ]]; then
+            avatar_react_think </dev/null >/dev/null 2>&1 6>&- 8>&- 9>&- &
+        fi
+        local model_args=()
+        if [[ -n ${T3_PROVIDER:-} && -n ${T3_MODEL:-} ]]; then
+            model_args=(--provider "$T3_PROVIDER" --model "$T3_MODEL")
+        fi
+        exec 6>"$MAIN_TURN_LOCK"
+        flock -n 6 || true
+        local rc=0
+        out=$(printf '%s' "$payload" | "$T3_BIN" thread start "$T3_PROJECT" "${model_args[@]}" --generate-title --wait --json - 2>>"$LOG") || rc=$?
+        exec 6>&-
+        new_tid=$(extract_t3_result "$out" | head -n 1)
+        reply=$(extract_t3_result "$out" | sed '1,/^---REPLY---$/d')
+        if [[ $rc -eq 0 && -n $new_tid ]]; then
+            set_current_thread "$new_tid"
+            tid="$new_tid"
+            exec 8>&-
+            if [[ -z ${reply//[[:space:]]/} ]]; then
+                reply=$(fetch_latest_assistant_reply "$tid")
+            fi
+        else
+            exec 8>&-
+            log "ERROR: failed to create thread (rc=$rc). Output: $out"
+            notify "Failed to start T3 thread (see log)"
+            avatar_schedule_hide
+            return 1
+        fi
+    fi
+
+    log "reply (${#reply} chars) from $tid"
+    if [[ -n ${reply//[[:space:]]/} ]]; then
+        ack_history_append "assistant" "$reply"
+        speak "$reply"
+    else
+        avatar_schedule_hide
+    fi
+    return 0
+}
+
+stop_recording_proc() {
+    local rec_pid wav_path
+    rec_pid=$(cat "$REC_PIDFILE" 2>/dev/null || true)
+    wav_path=$(cat "$REC_WAVFILE" 2>/dev/null || true)
+    rm -f "$REC_PIDFILE" "$REC_WAVFILE"
+    [[ -n $rec_pid ]] || return 1
+
+    kill -INT "$rec_pid" 2>/dev/null || true
+    for _ in {1..40}; do kill -0 "$rec_pid" 2>/dev/null || break; sleep 0.05; done
+    kill -0 "$rec_pid" 2>/dev/null && { kill -TERM "$rec_pid" 2>/dev/null || true; sleep 0.2; }
+    printf '%s' "$wav_path"
+    return 0
+}
+
+stop_and_transcribe() {
+    local clip="${1:-}"
+    [[ -n $clip && -s $clip ]] || { log "empty recording"; rm -f "${clip:-}"; return 1; }
+
+    local duration
+    duration=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$clip" 2>/dev/null || true)
+    if [[ -z $duration ]] || ! [[ $duration =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+        rm -f "$clip"; log "unreadable audio (press longer)"; avatar_schedule_hide 1; return 1
+    fi
+    log "stopped: ${duration}s audio"
+
+    if awk "BEGIN{exit !($duration < 0.35)}"; then
+        rm -f "$clip"; log "too short"; avatar_schedule_hide 1; return 1
+    fi
+
+    local mean_db
+    mean_db=$(ffmpeg -hide_banner -i "$clip" -af volumedetect -f null /dev/null 2>&1 \
+              | sed -n 's/.*mean_volume: \(-\?[0-9.]*\) dB/\1/p')
+    log "mean level: ${mean_db:-?} dB"
+    if [[ -n $mean_db ]] && [[ $mean_db =~ ^-?[0-9.]+$ ]] \
+       && awk "BEGIN{exit !($mean_db < -45)}"; then
+        rm -f "$clip"; log "too quiet (${mean_db} dB)"; notify "Too quiet — nothing heard"; avatar_schedule_hide 1; return 1
+    fi
+
+    local wcli
+    wcli=$(resolve_whisper_cli)
+    if [[ -z $wcli ]]; then
+        rm -f "$clip"
+        log "ERROR: whisper-cli not found (checked WHISPER_CLI and $WHISPER_DIR/build/bin/whisper-cli)"
+        notify "Error: whisper-cli not found"
+        avatar_schedule_hide 1
+        return 1
+    fi
+
+    local vad_args=()
+    if [[ -n ${WHISPER_VAD_MODEL:-} && -r $WHISPER_VAD_MODEL ]]; then
+        vad_args=(--vad -vm "$WHISPER_VAD_MODEL")
+    fi
+
+    local fast_args=(-t "$WHISPER_THREADS" -bo 1 -bs 1 -ac "$WHISPER_AUDIO_CTX")
+    local text
+    exec 9>"$LOCK_FILE"
+    flock 9
+    text=$("$wcli" \
+              "${vad_args[@]}" -m "$WHISPER_MODEL" -l "$WHISPER_LANG" -nt -np -sns \
+              --no-gpu "${fast_args[@]}" "$clip" 2>>"$LOG" \
+           | sed -e 's/^[[:space:]]*//' -e '/^$/d' | tr '\n' ' ' | sed 's/[[:space:]]*$//')
+    exec 9>&-
+
+    rm -f "$clip"
+
+    if [[ -z ${text//[[:space:]]/} ]]; then
+        log "no speech detected"
+        notify "No speech detected"
+        avatar_schedule_hide 1
+        return 1
+    fi
+
+    log "transcript: $text"
+    bubble_send "USER $text" </dev/null >/dev/null 2>&1 6>&- 8>&- 9>&- &
+    send_to_t3 "$text" 0
+}
+
+update_config_var() {
+    local key="$1" val="$2"
+    mkdir -p "$(dirname "$CONFIG_FILE")"
+    python3 - "$CONFIG_FILE" "$key" "$val" <<'EOF'
+import os, re, sys
+path, key, val = sys.argv[1], sys.argv[2], sys.argv[3]
+try:
+    with open(path) as f:
+        text = f.read()
+except OSError:
+    text = ""
+line = f'{key}="{val}"'
+pat = re.compile(rf"^{re.escape(key)}=.*$", re.MULTILINE)
+if pat.search(text):
+    text = pat.sub(line, text, count=1)
+else:
+    text = text.rstrip("\n") + ("\n" if text.strip() else "") + line + "\n"
+tmp = f"{path}.tmp.{os.getpid()}"
+with open(tmp, "w") as f:
+    f.write(text)
+os.replace(tmp, path)
+EOF
+}
+
+manage_voice() {
+    local sub="${1:-list}"
+    shift || true
+    case "$sub" in
+        list|ls|show)
+            echo "Active voices: EN=$TTS_VOICE_EN  FR=$TTS_VOICE_FR  (speed=$TTS_SPEED)"
+            echo ""
+            T3_CHAN_DATA_DIR="$DATA_DIR" "$TTS_BIN" --list-voices
+            echo ""
+            echo "Usage:"
+            echo "  t3-chan voice set <name|blend> [en|fr|all]"
+            echo "  t3-chan voice preview <name|blend> [sample text...]"
+            echo "  t3-chan voice pick [en|fr|all]"
+            ;;
+        set)
+            local v="${1:-}"
+            local scope="${2:-en}"
+            [[ -n $v ]] || { echo "usage: t3-chan voice set <name|blend> [en|fr|all]" >&2; return 2; }
+            T3_CHAN_DATA_DIR="$DATA_DIR" "$TTS_BIN" --validate-voice "$v" || return 1
+            case "$scope" in
+                en|EN)
+                    update_config_var TTS_VOICE_EN "$v"
+                    echo "English voice set to: $v"
+                    ;;
+                fr|FR)
+                    update_config_var TTS_VOICE_FR "$v"
+                    echo "French voice set to: $v"
+                    ;;
+                all|both)
+                    update_config_var TTS_VOICE_EN "$v"
+                    update_config_var TTS_VOICE_FR "$v"
+                    echo "English and French voices set to: $v"
+                    ;;
+                *)
+                    echo "Unknown scope '$scope' (use en, fr, or all)" >&2
+                    return 2
+                    ;;
+            esac
+            ;;
+        preview|try|test)
+            local v="${1:-}"
+            [[ -n $v ]] || { echo "usage: t3-chan voice preview <name|blend> [text...]" >&2; return 2; }
+            shift
+            T3_CHAN_DATA_DIR="$DATA_DIR" "$TTS_BIN" --validate-voice "$v" || return 1
+            local sample="$*"
+            if [[ -z $sample ]]; then
+                if [[ $v == *_fr || $v == ff_* ]]; then
+                    sample="Salut ! Voici un aperçu de cette voix pour T3 Code."
+                else
+                    sample="Hi there! This is how this voice sounds in T3 Code."
+                fi
+            fi
+            T3_CHAN_DATA_DIR="$DATA_DIR" "$TTS_BIN" --voice "$v" "$sample"
+            ;;
+        pick)
+            local scope="${1:-en}"
+            local vpy="$DATA_DIR/venv/bin/python"
+            [[ -x $vpy ]] || vpy="python3"
+            local choices
+            choices=$("$vpy" - "$DATA_DIR/models/voices-v1.0.bin" <<'EOF'
+import numpy as np, sys
+presets = [
+    ("anime", "Cute anime girl (English)"),
+    ("anime_kawaii", "Extra high-pitched kawaii anime girl"),
+    ("anime_bright", "Bright peppy anime girl"),
+    ("anime_soft", "Soft gentle anime girl"),
+    ("anime_fr", "Cute anime girl (French)"),
+]
+for k, d in presets:
+    print(f"{k}\t[preset] {d}")
+with np.load(sys.argv[1]) as data:
+    for name in sorted(data.files):
+        print(f"{name}\t[kokoro] {name}")
+EOF
+)
+            local picked=""
+            if command -v fzf >/dev/null 2>&1; then
+                picked=$(printf '%s\n' "$choices" | fzf --prompt="Select TTS voice ($scope) > " \
+                    --header="Enter: select & save | Ctrl-P: preview voice" \
+                    --bind "ctrl-p:execute-silent($BIN_DIR/t3-chan voice preview {1} &)" \
+                    | cut -f1)
+            else
+                local idx=1 name desc
+                local -a names=()
+                while IFS=$'\t' read -r name desc; do
+                    printf '%2d) %-15s %s\n' "$idx" "$name" "$desc"
+                    names+=("$name")
+                    idx=$((idx + 1))
+                done <<<"$choices"
+                while true; do
+                    printf '\nEnter number to select, "p <num>" to preview, or q to quit: '
+                    read -r ans || return 0
+                    [[ $ans == "q" || -z $ans ]] && return 0
+                    if [[ $ans =~ ^p[[:space:]]+([0-9]+)$ ]]; then
+                        local n="${BASH_REMATCH[1]}"
+                        if (( n >= 1 && n <= ${#names[@]} )); then
+                            manage_voice preview "${names[$((n-1))]}"
+                        fi
+                    elif [[ $ans =~ ^[0-9]+$ ]] && (( ans >= 1 && ans <= ${#names[@]} )); then
+                        picked="${names[$((ans-1))]}"
+                        break
+                    fi
+                done
+            fi
+            [[ -n $picked ]] || return 0
+            manage_voice set "$picked" "$scope"
+            manage_voice preview "$picked"
+            ;;
+        *)
+            if T3_CHAN_DATA_DIR="$DATA_DIR" "$TTS_BIN" --validate-voice "$sub" 2>/dev/null; then
+                manage_voice set "$sub" "${1:-en}"
+            else
+                echo "usage: t3-chan voice [list|set <name> [en|fr|all]|preview <name> [text]|pick [en|fr|all]]" >&2
+                return 2
+            fi
+            ;;
+    esac
+}
+
+manage_avatar() {
+    local sub="${1:-status}"
+    shift || true
+    case "$sub" in
+        show)
+            AVATAR_ENABLED=1
+            avatar_show
+            echo "Avatar shown"
+            ;;
+        hide)
+            avatar_bump_gen >/dev/null
+            avatar_hide
+            echo "Avatar hidden"
+            ;;
+        toggle)
+            avatar_bump_gen >/dev/null
+            avatar_ensure_running || { echo "Waifuland not running" >&2; return 1; }
+            avatar_ipc '{"command":"toggle_hidden"}'
+            ;;
+        animate|motion)
+            AVATAR_ENABLED=1
+            avatar_show
+            local idx="${1:-}"
+            local payload
+            if [[ -n $idx ]]; then
+                payload=$(python3 -c 'import json,sys; print(json.dumps({"command":"do_motion","group":"TapBody","index":int(sys.argv[1]),"priority":3}))' "$idx") || return 2
+            else
+                payload='{"command":"do_motion","group":"TapBody","priority":3}'
+            fi
+            avatar_ipc "$payload"
+            ;;
+        expr|expression)
+            AVATAR_ENABLED=1
+            avatar_show
+            local eid="${1:-exp_04}"
+            local payload
+            payload=$(python3 -c 'import json,sys; print(json.dumps({"command":"set_expression","id":sys.argv[1],"duration":6}))' "$eid")
+            avatar_ipc "$payload"
+            ;;
+        model|models)
+            avatar_ensure_running || { echo "Waifuland not running" >&2; return 1; }
+            if [[ $# -eq 0 ]]; then
+                avatar_ipc '{"command":"get_available_models"}'
+            else
+                local name="$1"
+                local payload
+                payload=$(python3 -c 'import json,sys; print(json.dumps({"command":"set_model","name":sys.argv[1]}))' "$name")
+                avatar_ipc "$payload"
+                python3 - "$XDG_CONFIG_HOME/waifuland/config.json" "$name" <<'EOF'
+import json, os, sys
+p, name = sys.argv[1], sys.argv[2]
+os.makedirs(os.path.dirname(p), exist_ok=True)
+try:
+    with open(p) as f:
+        d = json.load(f)
+except Exception:
+    d = {}
+d["default_model"] = name
+with open(p, "w") as f:
+    json.dump(d, f, indent=4)
+    f.write("\n")
+EOF
+            fi
+            ;;
+        auto-hide)
+            update_config_var AVATAR_AUTO_HIDE 1
+            echo "Avatar set to auto-hide after talking (zero idle overhead)."
+            ;;
+        always-on)
+            update_config_var AVATAR_AUTO_HIDE 0
+            AVATAR_ENABLED=1
+            avatar_show
+            echo "Avatar set to always-on."
+            ;;
+        on|enable)
+            update_config_var AVATAR_ENABLED 1
+            AVATAR_ENABLED=1
+            avatar_ensure_running
+            echo "Avatar enabled."
+            ;;
+        off|disable)
+            update_config_var AVATAR_ENABLED 0
+            avatar_hide
+            echo "Avatar disabled."
+            ;;
+        bubble)
+            local bsub="${1:-on}"
+            case "$bsub" in
+                on|enable)
+                    update_config_var BUBBLE_ENABLED 1
+                    echo "Speech bubble enabled."
+                    ;;
+                off|disable)
+                    update_config_var BUBBLE_ENABLED 0
+                    bubble_hide
+                    echo "Speech bubble disabled."
+                    ;;
+                hide)
+                    bubble_hide
+                    echo "Speech bubble hidden."
+                    ;;
+                *)
+                    echo "usage: t3-chan avatar bubble [on|off|hide]" >&2
+                    return 2
+                    ;;
+            esac
+            ;;
+        status)
+            echo "Avatar enabled:   ${AVATAR_ENABLED:-1}"
+            echo "Auto-hide:        ${AVATAR_AUTO_HIDE:-1} (delay: ${AVATAR_HIDE_DELAY:-4}s)"
+            if [[ -S $WAIFULAND_SOCK ]]; then
+                echo "Waifuland socket: $WAIFULAND_SOCK"
+                avatar_ipc '{"command":"get_status"}'
+            else
+                echo "Waifuland:        stopped"
+            fi
+            ;;
+        *)
+            echo "usage: t3-chan avatar [show|hide|toggle|animate|expr|model [name]|auto-hide|always-on|on|off|bubble|status]" >&2
+            return 2
+            ;;
+    esac
+}
+
+show_status() {
+    local tid
+    tid=$(get_current_thread)
+    echo "t3-chan v$VERSION ($PERSONA_NAME)"
+    echo "Config:        $CONFIG_FILE"
+    echo "Data dir:      $DATA_DIR"
+    echo "Project:       $T3_PROJECT"
+    echo "PTT button:    ${PTT_KEYNAME:-code $PTT_KEYCODE} (code ${PTT_KEYCODE:-?}, match: ${PTT_MATCH:-auto})"
+    echo "TTS enabled:   ${TTS_ENABLED:-1} (EN: $TTS_VOICE_EN, FR: $TTS_VOICE_FR)"
+    if pgrep -f "t3-chan-ptt|t3-voice-ptt" >/dev/null 2>&1; then
+        echo "PTT daemon:    running (pid $(pgrep -f "t3-chan-ptt|t3-voice-ptt" | tr '\n' ' '))"
+    else
+        echo "PTT daemon:    stopped"
+    fi
+    if [[ -n $tid ]]; then
+        echo "Active thread: $tid"
+        if [[ -n $T3_BIN ]]; then
+            "$T3_BIN" thread show "$tid" --messages 1 --json 2>/dev/null | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+    t = d.get("thread") or {}
+    print("  Title:      ", t.get("title", "?"))
+    print("  Status:     ", t.get("status", "?"))
+    print("  Link:       ", t.get("link", "?"))
+except Exception:
+    print("  (could not fetch thread details)")
+'
+        fi
+    else
+        echo "Active thread: (none — next voice press will open a new T3 conversation)"
+    fi
+}
+
+usage() {
+    cat <<EOF
+t3-chan v$VERSION — Voice & Live2D AI persona bridge for T3 Code
+
+Usage:
+  t3-chan start                  Start recording (interrupts active TTS)
+  t3-chan stop                   Stop recording, transcribe, send to T3, speak reply
+  t3-chan toggle                 Toggle recording
+  t3-chan send <text...>         Send text directly through the voice thread pipeline
+  t3-chan subagent <text...>     Run a task in a nested sub-agent inside the active chat
+  t3-chan new [project] [msg]    Clear active thread (or immediately start a new one)
+  t3-chan set <thread_id>        Switch active voice conversation to <thread_id>
+  t3-chan reset                  Clear active voice conversation
+  t3-chan status                 Show current voice thread and daemon status
+  t3-chan say <text...>          Speak text using local Kokoro TTS
+  t3-chan voice [list|set|preview|pick]
+  t3-chan avatar [show|hide|toggle|animate|expr|model|auto-hide|always-on|on|off|bubble|status]
+  t3-chan stop-tts               Stop any active TTS playback
+  t3-chan probe                  Interactively pick a mouse button or key for PTT
+  t3-chan --version              Print version
+EOF
+}
+
+case "${1:-status}" in
+    -h|--help|help)
+        usage
+        ;;
+    -v|--version|version)
+        echo "t3-chan $VERSION"
+        ;;
+    start)
+        recording && { log "start ignored: already recording"; exit 0; }
+        start_recording
+        ;;
+    stop)
+        recording || { log "stop ignored: not recording"; exit 0; }
+        clip=$(stop_recording_proc) || exit 0
+        stop_and_transcribe "$clip"
+        ;;
+    toggle)
+        if recording; then
+            clip=$(stop_recording_proc) || exit 0
+            stop_and_transcribe "$clip"
+        else
+            start_recording
+        fi
+        ;;
+    send)
+        shift
+        [[ $# -gt 0 ]] || { echo "usage: t3-chan send <message>" >&2; exit 2; }
+        send_to_t3 "$*" 0
+        ;;
+    subagent|sub)
+        shift
+        [[ $# -gt 0 ]] || { echo "usage: t3-chan subagent <task>" >&2; exit 2; }
+        run_subagent "$*"
+        ;;
+    new)
+        shift
+        if [[ $# -eq 0 ]]; then
+            clear_current_thread
+            echo "Active voice thread cleared. Next press will open a new T3 conversation."
+        elif [[ $# -eq 1 ]]; then
+            clear_current_thread
+            send_to_t3 "$1" 1
+        else
+            T3_PROJECT="$1"
+            shift
+            clear_current_thread
+            send_to_t3 "$*" 1
+        fi
+        ;;
+    set)
+        [[ -n ${2:-} ]] || { echo "usage: t3-chan set <thread_id>" >&2; exit 2; }
+        set_current_thread "$2"
+        echo "Active voice thread set to $2"
+        ;;
+    reset|clear)
+        clear_current_thread
+        echo "Active voice thread cleared."
+        ;;
+    say)
+        shift
+        [[ $# -gt 0 ]] || { echo "usage: t3-chan say <text>" >&2; exit 2; }
+        T3_CHAN_DATA_DIR="$DATA_DIR" T3_CHAN_CONFIG="$CONFIG_FILE" T3_CHAN_BUBBLE_SOCK="$BUBBLE_SOCK" \
+        TTS_LANG="$TTS_LANG" TTS_VOICE_EN="$TTS_VOICE_EN" TTS_VOICE_FR="$TTS_VOICE_FR" \
+        TTS_SPEED="$TTS_SPEED" TTS_MAX_CHARS="$TTS_MAX_CHARS" \
+            "$TTS_BIN" "$*"
+        ;;
+    voice|voices)
+        shift
+        manage_voice "$@"
+        ;;
+    avatar)
+        shift
+        manage_avatar "$@"
+        ;;
+    stop-tts)
+        stop_tts
+        ;;
+    probe)
+        exec "$PTT_BIN" --probe
+        ;;
+    status)
+        show_status
+        ;;
+    *)
+        usage >&2
+        exit 2
+        ;;
+esac

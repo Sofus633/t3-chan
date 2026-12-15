@@ -1,0 +1,373 @@
+#!/usr/bin/env python3
+"""Raw Linux evdev push-to-talk daemon for t3-chan.
+
+Watches the configured mouse/keyboard evdev device(s) so hold-to-talk fires
+`t3-chan start` on press and `t3-chan stop` on release (with micro-switch
+release debounce).
+
+Run `t3-chan-ptt --probe` (or `t3-chan probe`) to interactively pick any mouse
+button or key and save both the button and device to ~/.config/t3-chan/config.
+"""
+import argparse
+import glob
+import os
+import re
+import selectors
+import shlex
+import struct
+import subprocess
+import sys
+import time
+
+VERSION = "1.0.0"
+
+XDG_CONFIG = os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config"))
+CONFIG_FILE = os.environ.get(
+    "T3_CHAN_CONFIG",
+    os.path.join(XDG_CONFIG, "t3-chan", "config"),
+)
+SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+T3_CHAN_BIN = os.environ.get("T3_CHAN_BIN", os.path.join(SCRIPT_DIR, "t3-chan"))
+if not os.path.exists(T3_CHAN_BIN):
+    T3_CHAN_BIN = "t3-chan"
+
+# Linux struct input_event: timeval (2x long) + u16 type + u16 code + s32 value
+EVENT_FMT = "@llHHi"
+EVENT_SIZE = struct.calcsize(EVENT_FMT)
+EV_KEY = 0x01
+KEY_UP, KEY_DOWN = 0, 1
+
+BTN_NAMES = {
+    272: "BTN_LEFT",
+    273: "BTN_RIGHT",
+    274: "BTN_MIDDLE (Wheel Click)",
+    275: "BTN_SIDE (Thumb Back)",
+    276: "BTN_EXTRA (Thumb Forward)",
+    277: "BTN_FORWARD",
+    278: "BTN_BACK",
+    279: "BTN_TASK",
+    280: "BTN_280",
+    281: "BTN_281",
+    282: "BTN_282",
+}
+
+
+def load_config() -> dict[str, str]:
+    cfg: dict[str, str] = {}
+    candidates = [CONFIG_FILE]
+    legacy = os.path.join(XDG_CONFIG, "t3-voice", "config")
+    if legacy != CONFIG_FILE and not os.path.exists(CONFIG_FILE):
+        candidates.append(legacy)
+    for path in candidates:
+        try:
+            with open(path) as f:
+                for line in f:
+                    line = line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    k, v = k.strip(), v.strip()
+                    try:
+                        parts = shlex.split(v)
+                        v = parts[0] if parts else ""
+                    except ValueError:
+                        v = v.strip("\"'")
+                    cfg[k] = v
+            break
+        except OSError:
+            continue
+    return cfg
+
+
+def log(msg: str) -> None:
+    print(f"[t3-chan-ptt] {msg}", flush=True)
+
+
+def device_sysfs_name(event_path: str) -> str:
+    try:
+        with open(f"/sys/class/input/{os.path.basename(event_path)}/device/name") as f:
+            return f.read().strip()
+    except OSError:
+        return "?"
+
+
+def find_stable_by_id(event_path: str) -> str:
+    real = os.path.realpath(event_path)
+    for link in sorted(glob.glob("/dev/input/by-id/*event*")):
+        if os.path.realpath(link) == real:
+            return link
+    return ""
+
+
+def resolve_devices(cfg: dict[str, str]) -> list[str]:
+    explicit = os.environ.get("PTT_DEVICE") or cfg.get("PTT_DEVICE", "")
+    if explicit and os.path.exists(explicit):
+        return [os.path.realpath(explicit)]
+
+    match = (os.environ.get("PTT_MATCH") or cfg.get("PTT_MATCH", "")).strip()
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def add(p: str) -> None:
+        rp = os.path.realpath(p)
+        if rp not in seen and os.path.exists(rp):
+            seen.add(rp)
+            found.append(rp)
+
+    if match:
+        low = match.lower()
+        for pattern in ("/dev/input/by-id/*event-mouse", "/dev/input/by-id/*event-kbd", "/dev/input/by-id/*event*"):
+            for path in sorted(glob.glob(pattern)):
+                if low in os.path.basename(path).lower():
+                    add(path)
+        for path in sorted(glob.glob("/dev/input/event*")):
+            if low in device_sysfs_name(path).lower():
+                add(path)
+        return found
+
+    # Auto-detect: listen to all readable by-id mouse devices (ignoring virtual uinput devices)
+    for path in sorted(glob.glob("/dev/input/by-id/*event-mouse")):
+        name = device_sysfs_name(os.path.realpath(path)).lower()
+        if "t3-chan" in name or "uinput" in name:
+            continue
+        add(path)
+    if found:
+        return found
+
+    # Fallback: any readable event device whose name looks like a mouse
+    for path in sorted(glob.glob("/dev/input/event*")):
+        name = device_sysfs_name(path).lower()
+        if any(tok in name for tok in ("mouse", "pointer", "trackball", "touchpad")) and "t3-chan" not in name:
+            add(path)
+    return found
+
+
+def update_config_button(keycode: int, keyname: str, device_name: str, stable_path: str) -> None:
+    try:
+        with open(CONFIG_FILE) as f:
+            content = f.read()
+    except OSError:
+        content = ""
+
+    def set_var(text: str, var: str, val: str) -> str:
+        pat = re.compile(rf"^{re.escape(var)}=.*$", re.MULTILINE)
+        line = f"{var}={val}"
+        if pat.search(text):
+            return pat.sub(line, text, count=1)
+        sep = "\n" if text.strip() else ""
+        return text.rstrip("\n") + sep + line + "\n"
+
+    content = set_var(content, "PTT_KEYCODE", str(keycode))
+    content = set_var(content, "PTT_KEYNAME", shlex.quote(keyname))
+    if stable_path:
+        content = set_var(content, "PTT_DEVICE", shlex.quote(stable_path))
+        content = set_var(content, "PTT_MATCH", shlex.quote(device_name))
+    elif device_name and device_name != "?":
+        content = set_var(content, "PTT_DEVICE", '""')
+        content = set_var(content, "PTT_MATCH", shlex.quote(device_name))
+
+    os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
+    tmp = f"{CONFIG_FILE}.tmp.{os.getpid()}"
+    with open(tmp, "w") as f:
+        f.write(content)
+    os.replace(tmp, CONFIG_FILE)
+
+    print(f"\nSaved to {CONFIG_FILE}:")
+    print(f"  PTT_KEYCODE={keycode} ({keyname})")
+    if stable_path:
+        print(f"  PTT_DEVICE={stable_path}")
+    print(f"  PTT_MATCH={device_name}")
+    print("Restart the daemon to apply:  systemctl --user restart t3-chan-ptt")
+
+
+def list_devices() -> None:
+    devs = sorted(glob.glob("/dev/input/event*"))
+    if not devs:
+        print("No /dev/input/event* devices found.")
+        return
+    for path in devs:
+        readable = os.access(path, os.R_OK)
+        name = device_sysfs_name(path)
+        by_id = find_stable_by_id(path)
+        status = "OK" if readable else "NO-PERM"
+        extra = f"  ({by_id})" if by_id else ""
+        print(f"[{status:7s}] {path:18s}  {name}{extra}")
+
+
+def run_probe() -> None:
+    devs = []
+    for path in sorted(glob.glob("/dev/input/event*")):
+        try:
+            fd = os.open(path, os.O_RDONLY)
+            os.close(fd)
+        except OSError:
+            continue
+        name = device_sysfs_name(path)
+        if "t3-chan" in name.lower():
+            continue
+        devs.append((path, name))
+
+    if not devs:
+        print(
+            "No readable /dev/input/event* devices found.\n"
+            "Add your user to the 'input' group (sudo usermod -aG input \"$USER\") and re-login.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    print("Press the mouse button or key you want for t3-chan push-to-talk (Ctrl+C to cancel)...")
+    sel = selectors.DefaultSelector()
+    fds: dict[int, tuple[str, str]] = {}
+    for path, name in devs:
+        try:
+            fd = os.open(path, os.O_RDONLY)
+            fds[fd] = (path, name)
+            sel.register(fd, selectors.EVENT_READ, (path, name))
+        except OSError:
+            pass
+
+    picked = None
+    try:
+        while picked is None:
+            for key, _ in sel.select():
+                path, name = key.data
+                data = os.read(key.fileobj, EVENT_SIZE * 16)
+                for off in range(0, len(data) - EVENT_SIZE + 1, EVENT_SIZE):
+                    _, _, etype, code, value = struct.unpack(EVENT_FMT, data[off : off + EVENT_SIZE])
+                    if etype == EV_KEY and value == KEY_DOWN:
+                        if code in (272, 273):
+                            continue
+                        label = BTN_NAMES.get(code, f"code {code}")
+                        stable = find_stable_by_id(path)
+                        print(f"\nDetected: {label} (code {code}) on {path} [{name}]")
+                        if stable:
+                            print(f"Stable path: {stable}")
+                        picked = (code, label, name, stable)
+                        break
+    except KeyboardInterrupt:
+        print("\nCancelled.")
+        return
+    finally:
+        sel.close()
+        for fd in fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    if picked:
+        ans = input(f"Save {picked[1]} (code {picked[0]}) on [{picked[2]}] to {CONFIG_FILE}? [Y/n] ").strip().lower()
+        if ans in ("", "y", "yes"):
+            update_config_button(*picked)
+
+
+def fire(action: str) -> None:
+    log(f"{action} -> {T3_CHAN_BIN}")
+    try:
+        subprocess.Popen([T3_CHAN_BIN, action], start_new_session=True)
+    except OSError as e:
+        log(f"ERROR launching {T3_CHAN_BIN}: {e}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="t3-chan evdev push-to-talk daemon")
+    parser.add_argument("--probe", action="store_true", help="Interactively pick a PTT button and save to config")
+    parser.add_argument("--list-devices", action="store_true", help="List /dev/input/event* devices and permissions")
+    parser.add_argument("--version", action="version", version=f"t3-chan-ptt {VERSION}")
+    args = parser.parse_args()
+
+    if args.list_devices:
+        list_devices()
+        return 0
+    if args.probe:
+        run_probe()
+        return 0
+
+    cfg = load_config()
+    keycode = int(os.environ.get("PTT_KEYCODE") or cfg.get("PTT_KEYCODE", "275"))
+    keyname = os.environ.get("PTT_KEYNAME") or cfg.get("PTT_KEYNAME", BTN_NAMES.get(keycode, f"code {keycode}"))
+    debounce_s = float(os.environ.get("PTT_DEBOUNCE_MS") or cfg.get("PTT_DEBOUNCE_MS", "250")) / 1000.0
+
+    holding = False
+    release_deadline: float | None = None
+    while True:
+        devices = resolve_devices(cfg)
+        if not devices:
+            log("No matching input device found yet (run `t3-chan probe` to configure); retrying in 3s...")
+            time.sleep(3)
+            cfg = load_config()
+            continue
+
+        sel = selectors.DefaultSelector()
+        open_fds: dict[int, str] = {}
+        for dev in devices:
+            try:
+                fd = os.open(dev, os.O_RDONLY)
+                open_fds[fd] = dev
+                sel.register(fd, selectors.EVENT_READ, dev)
+            except OSError as e:
+                log(f"Cannot open {dev}: {e}")
+
+        if not open_fds:
+            sel.close()
+            log("No readable devices opened (is your user in the 'input' group?); retrying in 3s...")
+            time.sleep(3)
+            continue
+
+        dev_summary = ", ".join(f"{p} [{device_sysfs_name(p)}]" for p in open_fds.values())
+        log(f"Listening on {dev_summary} for {keyname} (code {keycode}, debounce {int(debounce_s * 1000)}ms)")
+
+        try:
+            while True:
+                timeout = None
+                if release_deadline is not None:
+                    timeout = max(0.0, release_deadline - time.monotonic())
+                events = sel.select(timeout)
+                if not events:
+                    if holding and release_deadline is not None and time.monotonic() >= release_deadline:
+                        holding = False
+                        release_deadline = None
+                        fire("stop")
+                    continue
+
+                for key, _ in events:
+                    data = os.read(key.fileobj, EVENT_SIZE * 16)
+                    if len(data) < EVENT_SIZE:
+                        continue
+                    for off in range(0, len(data) - EVENT_SIZE + 1, EVENT_SIZE):
+                        _, _, etype, code, value = struct.unpack(EVENT_FMT, data[off : off + EVENT_SIZE])
+                        if etype != EV_KEY or code != keycode:
+                            continue
+                        if value == KEY_DOWN:
+                            if release_deadline is not None:
+                                release_deadline = None
+                            elif not holding:
+                                holding = True
+                                fire("start")
+                        elif value == KEY_UP and holding and release_deadline is None:
+                            if debounce_s > 0:
+                                release_deadline = time.monotonic() + debounce_s
+                            else:
+                                holding = False
+                                fire("stop")
+        except KeyboardInterrupt:
+            log("Exiting.")
+            sel.close()
+            for fd in open_fds:
+                os.close(fd)
+            return 0
+        except OSError as e:
+            log(f"Device disconnected ({e}); waiting to reconnect...")
+            holding = False
+            release_deadline = None
+            sel.close()
+            for fd in open_fds:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            time.sleep(2)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

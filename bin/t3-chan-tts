@@ -1,0 +1,661 @@
+#!/usr/bin/env python3
+"""Local neural TTS for t3-chan using Kokoro-82M (ONNX) + PipeWire.
+
+Reads text from CLI arguments or stdin, strips markdown noise, splits into
+sentences, and pipelines synthesis with pw-play for low-latency playback,
+optional 30fps Waifuland lip-sync, and progressive word-synced bubble captions.
+"""
+import argparse
+import json
+import os
+import queue
+import random
+import re
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+VERSION = "1.0.0"
+
+XDG_DATA = os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share"))
+XDG_CONFIG = os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config"))
+XDG_RUNTIME = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+
+DATA_DIR = os.environ.get("T3_CHAN_DATA_DIR", os.path.join(XDG_DATA, "t3-chan"))
+VENV_PYTHON = os.path.join(DATA_DIR, "venv", "bin", "python")
+
+# Auto-reexec into t3-chan's isolated venv if invoked with system python3
+if os.environ.get("T3_CHAN_VENV_ACTIVE") != "1" and os.path.exists(VENV_PYTHON):
+    try:
+        import kokoro_onnx  # noqa: F401
+    except ImportError:
+        env = os.environ.copy()
+        env["T3_CHAN_VENV_ACTIVE"] = "1"
+        os.execve(VENV_PYTHON, [VENV_PYTHON, os.path.realpath(__file__), *sys.argv[1:]], env)
+
+import numpy as np  # noqa: E402
+import soundfile as sf  # noqa: E402
+from kokoro_onnx import Kokoro  # noqa: E402
+
+MODEL_PATH = os.environ.get("T3_CHAN_KOKORO_MODEL", os.path.join(DATA_DIR, "models", "kokoro-v1.0.onnx"))
+VOICES_PATH = os.environ.get("T3_CHAN_KOKORO_VOICES", os.path.join(DATA_DIR, "models", "voices-v1.0.bin"))
+CONFIG_FILE = os.environ.get("T3_CHAN_CONFIG", os.path.join(XDG_CONFIG, "t3-chan", "config"))
+RUN_DIR = os.path.join(XDG_RUNTIME, "t3-chan")
+PID_FILE = os.path.join(RUN_DIR, "tts.pid")
+HIDE_GEN_FILE = os.path.join(RUN_DIR, "avatar_hide_gen")
+WAIFULAND_SOCK = os.path.join(XDG_RUNTIME, "waifuland.sock")
+BUBBLE_SOCK = os.environ.get("T3_CHAN_BUBBLE_SOCK", os.path.join(XDG_RUNTIME, "t3-chan-bubble.sock"))
+LIPSYNC_FPS = 30
+
+VOICE_PRESETS = {
+    "anime": ("jf_tebukuro:0.40+jf_alpha:0.35+af_jessica:0.25", "Cute anime girl (English)"),
+    "anime_kawaii": ("jf_tebukuro:0.60+jf_alpha:0.20+af_jessica:0.20", "Extra high-pitched kawaii anime girl"),
+    "anime_bright": ("zf_xiaoyi:0.50+jf_alpha:0.25+af_jessica:0.25", "Bright peppy anime girl"),
+    "anime_soft": ("jf_nezumi:0.50+jf_alpha:0.25+af_bella:0.25", "Soft gentle anime girl"),
+    "anime_fr": ("jf_tebukuro:0.30+jf_alpha:0.25+ff_siwis:0.45", "Cute anime girl (French)"),
+}
+
+
+def load_config() -> dict[str, str]:
+    cfg: dict[str, str] = {}
+    candidates = [CONFIG_FILE]
+    legacy = os.path.join(XDG_CONFIG, "t3-voice", "config")
+    if legacy != CONFIG_FILE and not os.path.exists(CONFIG_FILE):
+        candidates.append(legacy)
+    for path in candidates:
+        try:
+            with open(path) as f:
+                for line in f:
+                    line = line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    k, v = k.strip(), v.strip()
+                    try:
+                        parts = shlex.split(v)
+                        v = parts[0] if parts else ""
+                    except ValueError:
+                        v = v.strip("\"'")
+                    cfg[k] = v
+            break
+        except OSError:
+            continue
+    return cfg
+
+
+def get_setting(cfg: dict[str, str], key: str, default: str) -> str:
+    """Environment overrides config file, which overrides built-in default."""
+    env_val = os.environ.get(key)
+    if env_val is not None and env_val != "":
+        return env_val
+    cfg_val = cfg.get(key)
+    if cfg_val is not None and cfg_val != "":
+        return cfg_val
+    return default
+
+
+def available_voice_names() -> list[str]:
+    with np.load(VOICES_PATH) as data:
+        return sorted(data.files)
+
+
+def parse_voice_spec(spec: str, valid_names: set[str]) -> list[tuple[str, float]]:
+    raw = spec.strip()
+    if not raw:
+        raise ValueError("Empty voice name")
+    preset = VOICE_PRESETS.get(raw.lower())
+    if preset:
+        raw = preset[0]
+    parts = [p.strip() for p in raw.split("+") if p.strip()]
+    if not parts:
+        raise ValueError(f"Invalid voice spec: {spec}")
+    items: list[tuple[str, float]] = []
+    total_w = 0.0
+    for part in parts:
+        if ":" in part:
+            name, w_str = part.split(":", 1)
+            name = name.strip()
+            try:
+                w = float(w_str)
+            except ValueError as e:
+                raise ValueError(f"Invalid weight in '{part}'") from e
+            if w <= 0:
+                raise ValueError(f"Weight must be positive in '{part}'")
+        else:
+            name, w = part, 1.0
+        if name not in valid_names:
+            raise ValueError(f"Unknown voice '{name}'")
+        items.append((name, w))
+        total_w += w
+    return [(name, w / total_w) for name, w in items]
+
+
+def bump_hide_gen() -> str:
+    token = f"{time.time_ns()}-{os.getpid()}"
+    try:
+        os.makedirs(RUN_DIR, exist_ok=True)
+        with open(HIDE_GEN_FILE, "w") as f:
+            f.write(token)
+    except OSError:
+        pass
+    return token
+
+
+class WaifulandClient:
+    """Best-effort IPC client for Waifuland visibility and 30fps lip-sync."""
+
+    def __init__(self, enabled: bool):
+        self.enabled = enabled
+        self.sock: socket.socket | None = None
+        self._buf = b""
+
+    def _connect(self) -> bool:
+        if not self.enabled or not os.path.exists(WAIFULAND_SOCK):
+            return False
+        if self.sock is not None:
+            return True
+        try:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(0.25)
+            s.connect(WAIFULAND_SOCK)
+            self.sock = s
+            self._buf = b""
+            return True
+        except OSError:
+            self.close()
+            return False
+
+    def send(self, payload: dict) -> dict | None:
+        if not self._connect():
+            return None
+        try:
+            assert self.sock is not None
+            self.sock.sendall((json.dumps(payload, separators=(",", ":")) + "\n").encode())
+            while b"\n" not in self._buf:
+                chunk = self.sock.recv(4096)
+                if not chunk:
+                    self.close()
+                    return None
+                self._buf += chunk
+            line, self._buf = self._buf.split(b"\n", 1)
+            return json.loads(line.decode(errors="replace"))
+        except (OSError, ValueError):
+            self.close()
+            return None
+
+    def ensure_visible(self) -> None:
+        if not self.enabled:
+            return
+        bump_hide_gen()
+        st = self.send({"command": "get_status"})
+        if st and st.get("ok") and st.get("hidden") is True:
+            self.send({"command": "toggle_hidden"})
+
+    def react_speaking(self, with_motion: bool = True) -> None:
+        if not self.enabled:
+            return
+        cmds: list[dict] = [
+            {"command": "release_pose", "fade": 0.25},
+            {"command": "set_pose", "pose": {"eye_smile": 0.45, "cheek": 0.35}, "duration": 6.0, "fade": 0.3},
+        ]
+        if with_motion:
+            cmds.append({"command": "do_motion", "group": "TapBody", "index": random.choice([0, 1, 2]), "priority": 2})
+        self.send({"command": "batch", "commands": cmds})
+
+    def finish_speaking(self, thinking_after: bool = False) -> None:
+        if not self.enabled:
+            return
+        if thinking_after:
+            self.send({
+                "command": "batch",
+                "commands": [
+                    {"command": "set_mouth_y", "reset": True},
+                    {"command": "release_pose", "fade": 0.25},
+                    {"command": "set_pose", "pose": {"head_z": -0.22, "head_y": 0.18, "eye_x": 0.35, "eye_y": 0.25}, "duration": 45.0, "fade": 0.4},
+                ],
+            })
+        else:
+            self.send({
+                "command": "batch",
+                "commands": [
+                    {"command": "set_mouth_y", "reset": True},
+                    {"command": "release_pose", "fade": 0.4},
+                ],
+            })
+
+    def set_mouth(self, value: float, duration: float = 0.18) -> None:
+        self.send({"command": "set_mouth_y", "value": round(float(value), 3), "duration": duration})
+
+    def close(self) -> None:
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+            self._buf = b""
+
+
+def compute_mouth_envelope(samples: np.ndarray, sr: int, fps: int = LIPSYNC_FPS) -> list[float]:
+    if samples.size == 0 or sr <= 0:
+        return []
+    hop = max(1, sr // fps)
+    n_frames = (len(samples) + hop - 1) // hop
+    env: list[float] = []
+    smooth = 0.0
+    for i in range(n_frames):
+        seg = samples[i * hop : (i + 1) * hop]
+        if seg.size == 0:
+            break
+        rms = float(np.sqrt(np.mean(seg * seg)))
+        val = max(0.0, min(1.0, (rms - 0.012) * 5.2))
+        smooth = 0.65 * val + 0.35 * smooth
+        env.append(smooth)
+    return env
+
+
+def compute_word_schedule(text: str, samples: np.ndarray, sr: int) -> list[tuple[float, str]]:
+    words = text.split()
+    if not words:
+        return []
+    total_dur = (len(samples) / sr) if (samples.size > 0 and sr > 0) else 0.0
+    if total_dur <= 0.05 or len(words) == 1:
+        return [(0.0, text)]
+
+    hop = max(1, sr // 50)
+    rms = np.array([
+        float(np.sqrt(np.mean(samples[i : i + hop] ** 2)))
+        for i in range(0, len(samples), hop)
+    ])
+    active = np.where(rms > 0.015)[0]
+    t_start = (active[0] * hop / sr) if active.size else 0.0
+    t_end = ((active[-1] + 1) * hop / sr) if active.size else total_dur
+    span = max(0.08, t_end - t_start)
+
+    weights = []
+    for w in words:
+        wlen = max(2, len(re.sub(r"[^A-Za-z0-9]", "", w)))
+        pause = 4.0 if w[-1:] in ".!?" else (2.2 if w[-1:] in ",;:" else 0.6)
+        weights.append(wlen + pause)
+    total_w = sum(weights)
+
+    sched: list[tuple[float, str]] = []
+    acc = 0.0
+    for i, w in enumerate(words):
+        t = t_start + (acc / total_w) * span
+        sched.append((0.0 if i == 0 else t, " ".join(words[: i + 1])))
+        acc += weights[i]
+    return sched
+
+
+def bubble_send(line: str, enabled: bool) -> None:
+    if not enabled or not os.path.exists(BUBBLE_SOCK):
+        return
+    clean = " ".join(line.splitlines()).strip()
+    if not clean:
+        return
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(0.2)
+        s.connect(BUBBLE_SOCK)
+        s.sendall((clean + "\n").encode("utf-8", errors="replace"))
+        s.close()
+    except OSError:
+        pass
+
+
+def schedule_avatar_hide(delay_sec: float) -> None:
+    """Spawn a tiny detached Python timer to hide Waifuland + bubble safely."""
+    if delay_sec < 0:
+        return
+    token = bump_hide_gen()
+    rec_pidfile = os.path.join(RUN_DIR, "rec.pid")
+    helper = (
+        "import json,os,socket,sys,time;"
+        "delay,tok,gen_f,rec_f,tts_f,wsock,bsock=float(sys.argv[1]),sys.argv[2],sys.argv[3],sys.argv[4],sys.argv[5],sys.argv[6],sys.argv[7];"
+        "time.sleep(delay);"
+        "cur=open(gen_f).read().strip() if os.path.exists(gen_f) else '';"
+        "sys.exit(0) if cur!=tok else None;"
+        "alive=lambda p:(os.path.exists(p) and (lambda s: s.isdigit() and (os.kill(int(s),0) or True))(open(p).read().strip())) if os.path.exists(p) else False;"
+        "\ntry:\n"
+        "  if alive(rec_f) or alive(tts_f): sys.exit(0)\n"
+        "except OSError: pass\n"
+        "def send(p,msg):\n"
+        "  if not os.path.exists(p): return None\n"
+        "  s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM);s.settimeout(0.3)\n"
+        "  try:\n"
+        "    s.connect(p);s.sendall(msg);return s.recv(4096)\n"
+        "  except OSError: return None\n"
+        "  finally: s.close()\n"
+        "send(bsock, b'HIDE\\n')\n"
+        "r=send(wsock, b'{\"command\":\"get_status\"}\\n')\n"
+        "if r and b'\"hidden\":false' in r.replace(b' ',b''): send(wsock, b'{\"command\":\"toggle_hidden\"}\\n')\n"
+    )
+    try:
+        subprocess.Popen(
+            [sys.executable, "-c", helper, str(delay_sec), token, HIDE_GEN_FILE, rec_pidfile, PID_FILE, WAIFULAND_SOCK, BUBBLE_SOCK],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        pass
+
+
+def resolve_voice(kokoro: Kokoro, spec: str):
+    items = parse_voice_spec(spec, set(kokoro.voices.keys()))
+    if len(items) == 1:
+        return items[0][0]
+    vec = None
+    for name, w in items:
+        style = kokoro.get_voice_style(name)
+        vec = style * w if vec is None else vec + style * w
+    return vec.astype(np.float32)
+
+
+FRENCH_MARKERS = re.compile(
+    r"\b(je|tu|il|elle|nous|vous|ils|elles|c'est|est-ce|dans|pour|avec|mais|"
+    r"donc|pas|une|des|les|aux|sur|très|bien|aussi|alors|voici|voilà|peux|"
+    r"peut|fait|faire|être|avoir|bonjour|salut|merci|oui|non|nouvelle|fichier)\b",
+    re.IGNORECASE,
+)
+FRENCH_ACCENTS = re.compile(r"[éèêëàâäîïôöùûüçœæ]", re.IGNORECASE)
+
+stop_event = threading.Event()
+in_ort_init = threading.Event()
+current_player = None
+
+
+def handle_signal(_signum, _frame):
+    stop_event.set()
+    if current_player and current_player.poll() is None:
+        try:
+            current_player.terminate()
+        except OSError:
+            pass
+    if in_ort_init.is_set():
+        # Guard against onnxruntime C++ threadpool std::terminate during init
+        os._exit(0)
+
+
+def clean_for_speech(text: str, max_chars: int) -> str:
+    text = re.sub(r"```[\s\S]*?```", " (code block omitted). ", text)
+    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+    text = re.sub(r"https?://\S+", "", text)
+    text = re.sub(r"`([^`]+)`", r"\1", text)
+    text = re.sub(r"^\s{0,3}#{1,6}\s+", "", text, flags=re.MULTILINE)
+    text = re.sub(r"^\s*>\s?", "", text, flags=re.MULTILINE)
+    text = re.sub(r"^\s*[-*•]\s+", "", text, flags=re.MULTILINE)
+    text = re.sub(r"\*\*([^*]+)\*\*", r"\1", text)
+    text = re.sub(r"__([^_]+)__", r"\1", text)
+    text = re.sub(r"(?<!\w)\*([^*\n]+)\*(?!\w)", r"\1", text)
+    text = re.sub(r"\n{2,}", ". ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+
+    if max_chars > 0 and len(text) > max_chars:
+        cut = text[:max_chars]
+        last_punct = max(cut.rfind(". "), cut.rfind("! "), cut.rfind("? "))
+        if last_punct > max_chars // 2:
+            cut = cut[: last_punct + 1]
+        text = cut.rstrip() + " Check T3 for the full response."
+    return text
+
+
+def detect_lang(text: str, forced: str) -> str:
+    if forced in ("fr", "fr-fr"):
+        return "fr-fr"
+    if forced in ("en", "en-us"):
+        return "en-us"
+    fr_hits = len(FRENCH_MARKERS.findall(text)) + len(FRENCH_ACCENTS.findall(text))
+    words = max(1, len(text.split()))
+    if fr_hits >= 3 and (fr_hits / words) >= 0.08:
+        return "fr-fr"
+    return "en-us"
+
+
+def split_sentences(text: str) -> list[str]:
+    parts = re.split(r"(?<=[.!?])\s+", text)
+    chunks = []
+    buf = ""
+    for p in parts:
+        p = p.strip()
+        if not p:
+            continue
+        if len(buf) + len(p) + 1 <= 260:
+            buf = f"{buf} {p}".strip()
+        else:
+            if buf:
+                chunks.append(buf)
+            buf = p
+    if buf:
+        chunks.append(buf)
+    return chunks
+
+
+def main() -> int:
+    cfg = load_config()
+    default_lang = get_setting(cfg, "TTS_LANG", "auto")
+    default_voice_en = get_setting(cfg, "TTS_VOICE_EN", "anime")
+    default_voice_fr = get_setting(cfg, "TTS_VOICE_FR", "anime_fr")
+    default_speed = float(get_setting(cfg, "TTS_SPEED", "1.10"))
+    default_max_chars = int(get_setting(cfg, "TTS_MAX_CHARS", "1200"))
+    avatar_enabled = get_setting(cfg, "AVATAR_ENABLED", "1") == "1"
+    avatar_auto_hide = get_setting(cfg, "AVATAR_AUTO_HIDE", "1") == "1"
+    bubble_enabled = get_setting(cfg, "BUBBLE_ENABLED", "1") == "1"
+    persona_name = get_setting(cfg, "PERSONA_NAME", "T3-chan")
+    try:
+        avatar_hide_delay = float(get_setting(cfg, "AVATAR_HIDE_DELAY", "4"))
+    except ValueError:
+        avatar_hide_delay = 4.0
+
+    parser = argparse.ArgumentParser(description="Speak text locally with Kokoro-82M.")
+    parser.add_argument("text", nargs="*", help="Text to speak (reads stdin if omitted)")
+    parser.add_argument("--lang", default=default_lang)
+    parser.add_argument("--voice", default="", help="Override voice for any language (preset, name, or blend)")
+    parser.add_argument("--voice-en", default=default_voice_en)
+    parser.add_argument("--voice-fr", default=default_voice_fr)
+    parser.add_argument("--speed", type=float, default=default_speed)
+    parser.add_argument("--max-chars", type=int, default=default_max_chars)
+    parser.add_argument("--raw", action="store_true", help="Do not strip markdown")
+    parser.add_argument("--no-auto-hide", action="store_true", help="Keep avatar visible after speaking")
+    parser.add_argument("--thinking-after", action="store_true", help="Transition avatar to thinking pose after speaking")
+    parser.add_argument("--no-motion", action="store_true", help="Skip TapBody gesture on speech start")
+    parser.add_argument("--list-voices", action="store_true", help="List presets and built-in Kokoro voices")
+    parser.add_argument("--validate-voice", default="", help="Validate a voice name, preset, or blend")
+    parser.add_argument("--version", action="version", version=f"t3-chan-tts {VERSION}")
+    args = parser.parse_args()
+
+    if args.list_voices:
+        names = available_voice_names()
+        print("Presets:")
+        for pname, (blend, desc) in VOICE_PRESETS.items():
+            print(f"  {pname:14s}  {desc}  [{blend}]")
+        print("\nBuilt-in Kokoro voices (blend any with '+' and optional ':weight'):")
+        groups: dict[str, list[str]] = {}
+        for n in names:
+            prefix = n.split("_", 1)[0]
+            groups.setdefault(prefix, []).append(n)
+        labels = {
+            "af": "English (US, female)", "am": "English (US, male)",
+            "bf": "English (UK, female)", "bm": "English (UK, male)",
+            "ff": "French (female)", "jf": "Japanese (female)", "jm": "Japanese (male)",
+            "zf": "Chinese (female)", "zm": "Chinese (male)",
+            "ef": "Spanish (female)", "em": "Spanish (male)",
+            "if": "Italian (female)", "im": "Italian (male)",
+            "pf": "Portuguese (female)", "pm": "Portuguese (male)",
+            "hf": "Hindi (female)", "hm": "Hindi (male)",
+        }
+        for prefix in sorted(groups):
+            label = labels.get(prefix, prefix)
+            print(f"  {label:22s}: {', '.join(groups[prefix])}")
+        return 0
+
+    if args.validate_voice:
+        try:
+            parse_voice_spec(args.validate_voice, set(available_voice_names()))
+            return 0
+        except ValueError as e:
+            print(str(e), file=sys.stderr)
+            return 1
+
+    raw_text = " ".join(args.text).strip() if args.text else sys.stdin.read().strip()
+    if not raw_text:
+        return 0
+
+    spoken = raw_text if args.raw else clean_for_speech(raw_text, args.max_chars)
+    if not spoken:
+        return 0
+
+    lang = detect_lang(spoken, args.lang.lower())
+    voice_spec = args.voice.strip() or (args.voice_fr if lang == "fr-fr" else args.voice_en)
+    chunks = split_sentences(spoken)
+    if not chunks:
+        return 0
+
+    os.makedirs(RUN_DIR, exist_ok=True)
+    try:
+        with open(PID_FILE) as f:
+            old_pid = int(f.read().strip())
+        if old_pid != os.getpid():
+            os.kill(old_pid, signal.SIGTERM)
+    except (OSError, ValueError):
+        pass
+
+    with open(PID_FILE, "w") as f:
+        f.write(str(os.getpid()))
+
+    signal.signal(signal.SIGTERM, handle_signal)
+    signal.signal(signal.SIGINT, handle_signal)
+
+    audio_q: queue.Queue = queue.Queue(maxsize=2)
+    waifu = WaifulandClient(avatar_enabled)
+
+    def producer():
+        try:
+            in_ort_init.set()
+            kokoro = Kokoro(MODEL_PATH, VOICES_PATH)
+            in_ort_init.clear()
+            try:
+                voice_vec = resolve_voice(kokoro, voice_spec)
+            except ValueError as e:
+                print(f"[t3-chan-tts] {e}; falling back to af_heart", file=sys.stderr)
+                voice_vec = "af_heart"
+            for chunk in chunks:
+                if stop_event.is_set():
+                    break
+                samples, sr = kokoro.create(chunk, voice=voice_vec, speed=args.speed, lang=lang)
+                if stop_event.is_set():
+                    break
+                envelope = compute_mouth_envelope(samples, sr) if avatar_enabled else []
+                word_sched = compute_word_schedule(chunk, samples, sr) if bubble_enabled else []
+                tmp = tempfile.NamedTemporaryFile(prefix="t3tts-", suffix=".wav", dir=RUN_DIR, delete=False)
+                tmp.close()
+                sf.write(tmp.name, samples, sr)
+                audio_q.put((tmp.name, envelope, chunk, word_sched))
+        except Exception as e:
+            print(f"[t3-chan-tts] synthesis error: {e}", file=sys.stderr)
+        finally:
+            in_ort_init.clear()
+            audio_q.put(None)
+
+    t = threading.Thread(target=producer, daemon=True)
+    t.start()
+
+    global current_player
+    shown = False
+    try:
+        while not stop_event.is_set():
+            try:
+                item = audio_q.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if item is None:
+                break
+            wav_path, envelope, chunk_text, word_sched = item
+            try:
+                if not stop_event.is_set():
+                    if not shown:
+                        waifu.ensure_visible()
+                        waifu.react_speaking(with_motion=not args.no_motion)
+                        if bubble_enabled and persona_name:
+                            bubble_send(f"NAME {persona_name}", True)
+                        shown = True
+                    next_word_idx = 0
+                    if bubble_enabled:
+                        if word_sched:
+                            bubble_send(f"BOT {word_sched[0][1]}", bubble_enabled)
+                            next_word_idx = 1
+                        else:
+                            bubble_send(f"BOT {chunk_text}", bubble_enabled)
+                    current_player = subprocess.Popen(
+                        ["pw-play", wav_path],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    if (envelope and avatar_enabled) or (word_sched and bubble_enabled):
+                        start_t = time.monotonic()
+                        frame_dt = 1.0 / LIPSYNC_FPS
+                        n_env = len(envelope)
+                        n_words = len(word_sched)
+                        while current_player.poll() is None and not stop_event.is_set():
+                            elapsed = time.monotonic() - start_t
+                            idx = int(elapsed * LIPSYNC_FPS)
+                            if envelope and avatar_enabled:
+                                val = envelope[idx] if idx < n_env else 0.0
+                                waifu.set_mouth(val)
+                            if bubble_enabled and next_word_idx < n_words:
+                                latest = None
+                                while next_word_idx < n_words and elapsed >= word_sched[next_word_idx][0]:
+                                    latest = word_sched[next_word_idx][1]
+                                    next_word_idx += 1
+                                if latest is not None:
+                                    bubble_send(f"BOT {latest}", bubble_enabled)
+                            next_t = start_t + (idx + 1) * frame_dt
+                            sleep_for = next_t - time.monotonic()
+                            if sleep_for > 0:
+                                time.sleep(min(sleep_for, 0.04))
+                    current_player.wait()
+                    if bubble_enabled and word_sched and next_word_idx < len(word_sched) and not stop_event.is_set():
+                        bubble_send(f"BOT {chunk_text}", bubble_enabled)
+                    if avatar_enabled:
+                        waifu.set_mouth(0.0, duration=0.15)
+            finally:
+                current_player = None
+                try:
+                    os.unlink(wav_path)
+                except OSError:
+                    pass
+            if stop_event.is_set():
+                break
+    finally:
+        if avatar_enabled:
+            waifu.finish_speaking(thinking_after=args.thinking_after and not stop_event.is_set())
+            waifu.close()
+        if (shown or bubble_enabled) and avatar_auto_hide and not args.no_auto_hide and not stop_event.is_set():
+            schedule_avatar_hide(avatar_hide_delay)
+        while not audio_q.empty():
+            leftover = audio_q.get_nowait()
+            if leftover:
+                lpath = leftover[0] if isinstance(leftover, tuple) else leftover
+                try:
+                    os.unlink(lpath)
+                except OSError:
+                    pass
+        try:
+            with open(PID_FILE) as f:
+                if f.read().strip() == str(os.getpid()):
+                    os.unlink(PID_FILE)
+        except OSError:
+            pass
+    if stop_event.is_set() and t.is_alive():
+        os._exit(0)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
