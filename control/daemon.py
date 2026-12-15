@@ -31,11 +31,10 @@ def _notify_bubble(text: str) -> None:
     if not os.path.exists(BUBBLE_SOCK):
         return
     try:
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(0.15)
-        s.connect(BUBBLE_SOCK)
-        s.sendall((f"BOT {text}\n").encode("utf-8", errors="replace"))
-        s.close()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(0.15)
+            s.connect(BUBBLE_SOCK)
+            s.sendall((f"BOT {text}\n").encode("utf-8", errors="replace"))
     except OSError:
         pass
 

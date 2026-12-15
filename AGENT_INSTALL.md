@@ -37,7 +37,8 @@ Decision rules:
 ### Arch / CachyOS / Manjaro / EndeavourOS
 ```bash
 sudo pacman -S --needed --noconfirm \
-  git curl unzip cmake base-devel pkgconf python pipewire ffmpeg libnotify \
+  git curl unzip cmake base-devel pkgconf python python-evdev python-pillow \
+  pipewire ffmpeg libnotify \
   wayland wayland-protocols cairo pango libglvnd mesa
 ```
 
@@ -45,7 +46,7 @@ sudo pacman -S --needed --noconfirm \
 ```bash
 sudo apt-get update && sudo apt-get install -y \
   git curl unzip cmake build-essential pkg-config python3 python3-venv python3-pip \
-  pipewire-bin ffmpeg libnotify-bin \
+  python3-evdev python3-pil pipewire-bin ffmpeg libnotify-bin \
   libwayland-dev wayland-protocols libcairo2-dev libpango1.0-dev \
   libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dev
 ```
@@ -54,7 +55,7 @@ sudo apt-get update && sudo apt-get install -y \
 ```bash
 sudo dnf install -y \
   git curl unzip cmake gcc gcc-c++ make pkgconf-pkg-config python3 \
-  pipewire-utils ffmpeg libnotify \
+  python3-evdev python3-pillow pipewire-utils ffmpeg libnotify \
   wayland-devel wayland-protocols-devel cairo-devel pango-devel \
   mesa-libEGL-devel mesa-libGL-devel
 ```
@@ -63,7 +64,7 @@ sudo dnf install -y \
 ```bash
 sudo zypper --non-interactive install \
   git curl unzip cmake gcc gcc-c++ make pkg-config python3 \
-  pipewire-tools ffmpeg libnotify-tools \
+  python3-evdev python3-Pillow pipewire-tools ffmpeg libnotify-tools \
   wayland-devel wayland-protocols-devel cairo-devel pango-devel \
   Mesa-libEGL-devel Mesa-libGL-devel
 ```
@@ -71,7 +72,9 @@ sudo zypper --non-interactive install \
 ### NixOS
 Add the following packages to `environment.systemPackages` / `home.packages` (or `nix-shell -p`), then run `./install.sh --yes --no-system-deps`:
 ```nix
-git curl unzip cmake gcc gnumake pkg-config python3 pipewire ffmpeg libnotify
+git curl unzip cmake gcc gnumake pkg-config python3
+python3Packages.evdev python3Packages.pillow
+pipewire ffmpeg libnotify
 wayland wayland-protocols wayland-scanner cairo pango libGL mesa
 ```
 
@@ -97,12 +100,13 @@ cd t3-chan
 
 Optional flags:
 - `--whisper-model base` (faster/smaller on low-CPU machines; default `small`)
+- `--no-control` (skip Skydive `/dev/uinput` desktop control binary, Python deps, and `t3-chan-control.service`)
 - `--compat-t3-voice` (also creates `t3-voice*` symlinks for legacy scripts)
 - `--dry-run` (verify exact commands first)
 
 ---
 
-## Step 4: Input Group Permissions (Required for Push-to-Talk)
+## Step 4: Input Group & `/dev/uinput` Permissions (Required for Push-to-Talk & Desktop Control)
 
 If `id -nG` does **not** include `input`:
 
@@ -110,7 +114,14 @@ If `id -nG` does **not** include `input`:
 sudo usermod -aG input "$USER"
 ```
 
-Tell the user they must **log out and log back in** (or reboot) once for the new group membership to take effect on `/dev/input/event*`.
+For Skydive desktop control (`t3-chan-control`), `/dev/uinput` must also be writable by your user. If `test -w /dev/uinput` fails on your distro, install a udev rule:
+
+```bash
+echo 'KERNEL=="uinput", GROUP="input", MODE="0660", OPTIONS+="static_node=uinput"' | sudo tee /etc/udev/rules.d/99-t3-chan-uinput.rules
+sudo udevadm control --reload-rules && sudo udevadm trigger /dev/uinput
+```
+
+Tell the user they must **log out and log back in** (or reboot) once for the new group membership to take effect on `/dev/input/event*` and `/dev/uinput`.
 
 ---
 
@@ -132,12 +143,16 @@ Run all verification checks:
 t3-chan-doctor
 t3-chan --version
 t3-chan status
+t3-chan control status
+t3-chan control benchmark --dry-run
 t3-chan say "T3 chan is installed and ready."
 ```
 
 Expected results:
 - `t3-chan-doctor` exits `0` with `0 failures`.
+- `t3-chan control status` prints monitor geometry and daemon status (and `t3-chan control screenshot` captures the focused monitor).
 - `t3-chan say ...` plays audible speech through PipeWire (and shows the avatar + speech bubble if enabled).
+- Vision backends for `t3-chan control run` can be configured in `~/.config/t3-chan/config` (`T3_CHAN_VISION_BACKEND`: `auto`, `openai`, `gemini`, `t3`, or `mock`; `T3_CHAN_VISION_URL`, `T3_CHAN_VISION_MODEL`).
 - Finally, tell the user to run `t3-chan probe` in their terminal and press their desired push-to-talk mouse button or key, then restart the daemon with:
   ```bash
   systemctl --user restart t3-chan-ptt
@@ -154,4 +169,6 @@ Expected results:
 | `t3-chan-bubble` says `Missing required Wayland globals` | Compositor lacks `wlr-layer-shell` (e.g. GNOME/X11) | Set `AVATAR_ENABLED=0` and `BUBBLE_ENABLED=0` in `~/.config/t3-chan/config` |
 | `whisper-cli not found` | Build failed or custom path | Run `./install.sh --no-system-deps --no-tts --no-avatar` or set `WHISPER_CLI=/path/to/whisper-cli` |
 | Wrong mouse button triggers PTT | Default `PTT_KEYCODE=275` doesn't match user's mouse | Run `t3-chan probe` and `systemctl --user restart t3-chan-ptt` |
+| `/dev/uinput is not writable` | Missing `input` group or udev rule for `uinput` | Add udev rule from Step 4, ensure user is in `input` group, re-login |
+| `Missing python-evdev or python-pillow` | Control Python packages not installed | Install `python-evdev python-pillow` (Arch) / `python3-evdev python3-pil` (Debian/Ubuntu) / `python3-evdev python3-pillow` (Fedora) / `python3-evdev python3-Pillow` (openSUSE) |
 | Browser goes Back when holding mouse thumb button | Compositor forwards mouse side button | Add button-swallow rule from `docs/COMPOSITORS.md` |

@@ -22,7 +22,7 @@ for sh_file in "$REPO_DIR/bin/t3-chan" "$REPO_DIR/install.sh" "$REPO_DIR/doctor.
 done
 
 # 2. Python syntax checks
-for py_file in "$REPO_DIR/bin/t3-chan-ptt" "$REPO_DIR/bin/t3-chan-tts"; do
+for py_file in "$REPO_DIR/bin/t3-chan-ptt" "$REPO_DIR/bin/t3-chan-tts" "$REPO_DIR/bin/t3-chan-control" "$REPO_DIR"/control/*.py; do
     if python3 -m py_compile "$py_file"; then
         ok "py_compile $(basename "$py_file")"
     else
@@ -43,6 +43,12 @@ else
     fail "t3-chan-ptt --version"
 fi
 
+if "$REPO_DIR/bin/t3-chan-control" --version | grep -q "t3-chan-control "; then
+    ok "t3-chan-control --version"
+else
+    fail "t3-chan-control --version"
+fi
+
 # 4. Dry-run install test
 if "$REPO_DIR/install.sh" --dry-run --yes --no-avatar >/dev/null 2>&1; then
     ok "install.sh --dry-run --yes --no-avatar"
@@ -56,8 +62,8 @@ trap 'rm -rf "$TMP_ROOT"' EXIT
 if XDG_CONFIG_HOME="$TMP_ROOT/cfg" XDG_DATA_HOME="$TMP_ROOT/data" \
    "$REPO_DIR/install.sh" --yes --prefix "$TMP_ROOT/local" --data-dir "$TMP_ROOT/data/t3-chan" \
    --no-system-deps --no-whisper --no-tts --no-avatar --no-systemd >/dev/null 2>&1; then
-    if [[ -x "$TMP_ROOT/local/bin/t3-chan" && -x "$TMP_ROOT/local/bin/t3-chan-ptt" && -x "$TMP_ROOT/local/bin/t3-chan-tts" && -f "$TMP_ROOT/cfg/t3-chan/config" ]]; then
-        ok "isolated install creates binaries and config"
+    if [[ -x "$TMP_ROOT/local/bin/t3-chan" && -x "$TMP_ROOT/local/bin/t3-chan-ptt" && -x "$TMP_ROOT/local/bin/t3-chan-tts" && -x "$TMP_ROOT/local/bin/t3-chan-control" && -f "$TMP_ROOT/data/t3-chan/control/daemon.py" && -f "$TMP_ROOT/cfg/t3-chan/config" ]]; then
+        ok "isolated install creates binaries, control package, and config"
     else
         fail "isolated install missing expected files"
     fi
@@ -99,7 +105,7 @@ ok "unit assertions on bin/t3-chan"
 
 # 8. Strict PII / personal-path leak scan across repository files
 LEAK_HITS=$(grep -rnE '/home/[a-zA-Z0-9._-]+/|/mnt/[a-zA-Z0-9._-]+|[a-zA-Z0-9._%+-]+@(gmail|proton|hotmail|outlook)\.[a-z]+|mcp:[0-9a-f]{8}-[0-9a-f]{4}|ghp_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}' \
-    "$REPO_DIR/bin" "$REPO_DIR/bubble" "$REPO_DIR/config" "$REPO_DIR/systemd" \
+    "$REPO_DIR/bin" "$REPO_DIR/bubble" "$REPO_DIR/config" "$REPO_DIR/control" "$REPO_DIR/systemd" \
     "$REPO_DIR/install.sh" "$REPO_DIR/doctor.sh" "$REPO_DIR/README.md" "$REPO_DIR/AGENT_INSTALL.md" "$REPO_DIR/docs" 2>/dev/null || true)
 if [[ -z $LEAK_HITS ]]; then
     ok "zero personal/secret leaks across repository"

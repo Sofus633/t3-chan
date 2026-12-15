@@ -1,0 +1,12 @@
+[Unit]
+Description=t3-chan Skydive ultra-low-latency desktop control daemon
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/t3-chan-control daemon
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

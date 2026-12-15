@@ -107,6 +107,32 @@ if [[ ${AVATAR_ENABLED:-1} -eq 1 ]]; then
     fi
 fi
 
+# 7. Skydive Desktop Control (/dev/uinput, evdev/PIL, screenshot backend)
+if [[ ${CONTROL_ENABLED:-1} -eq 1 ]]; then
+    if [[ -w /dev/uinput ]]; then
+        ok "/dev/uinput is writable (zero-spawn kernel input ready)"
+    else
+        warn "/dev/uinput is not writable (ensure user is in 'input' group or add udev rule: KERNEL==\"uinput\", GROUP=\"input\", MODE=\"0660\")"
+    fi
+    if python3 -c "import evdev, PIL" >/dev/null 2>&1; then
+        ok "Python control deps ready (evdev, PIL)"
+    else
+        warn "Missing python-evdev or python-pillow (required for t3-chan-control)"
+    fi
+    SHOT_BACKEND=""
+    for sb in niri grim spectacle scrot ffmpeg; do
+        if command -v "$sb" >/dev/null 2>&1; then
+            SHOT_BACKEND="$sb"
+            break
+        fi
+    done
+    if [[ -n $SHOT_BACKEND ]]; then
+        ok "Screenshot backend available ($SHOT_BACKEND)"
+    else
+        warn "No screenshot backend found (install grim, niri, spectacle, scrot, or ffmpeg)"
+    fi
+fi
+
 echo ""
 echo "Summary: $PASS passed, $WARN warnings, $FAIL failures"
 [[ $FAIL -eq 0 ]]

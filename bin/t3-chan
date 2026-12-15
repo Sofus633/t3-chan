@@ -8,11 +8,12 @@
 
 set -uo pipefail
 
-VERSION="1.0.0"
+VERSION="2.0.0"
 
 BIN_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 TTS_BIN="${T3_CHAN_TTS_BIN:-$BIN_DIR/t3-chan-tts}"
 PTT_BIN="${T3_CHAN_PTT_BIN:-$BIN_DIR/t3-chan-ptt}"
+CONTROL_BIN="${T3_CHAN_CONTROL_BIN:-$BIN_DIR/t3-chan-control}"
 
 XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 XDG_DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
@@ -43,6 +44,7 @@ ACK_HISTORY="$RUN_DIR/ack_history.json"
 HIDE_GEN_FILE="$RUN_DIR/avatar_hide_gen"
 WAIFULAND_SOCK="$XDG_RUNTIME_DIR/waifuland.sock"
 BUBBLE_SOCK="${T3_CHAN_BUBBLE_SOCK:-$XDG_RUNTIME_DIR/t3-chan-bubble.sock}"
+CONTROL_SOCK="${T3_CHAN_CONTROL_SOCK:-$XDG_RUNTIME_DIR/t3-chan-control.sock}"
 
 # Portable defaults (overridden by ~/.config/t3-chan/config)
 PERSONA_NAME="T3-chan"
@@ -77,6 +79,11 @@ AVATAR_AUTO_HIDE=1
 AVATAR_HIDE_DELAY=4
 BUBBLE_ENABLED=1
 BUSY_DEFAULT_SUBAGENT=0
+CONTROL_ENABLED=1
+T3_CHAN_VISION_BACKEND="auto"
+T3_CHAN_VISION_URL=""
+T3_CHAN_VISION_MODEL=""
+CONTROL_MAX_STEPS=15
 
 [[ -r $CONFIG_FILE ]] && source "$CONFIG_FILE"
 
@@ -496,6 +503,36 @@ text = sys.argv[1].strip()
 lead_en = r"(?:(?:oh|uh|um|well)\s+)*(?:(?:please|hey|ok(?:ay)?)\s*[,:]?\s*)*"
 lead_fr = r"(?:(?:euh|ben|bon)\s+)*(?:(?:s'il\s+te\s+pla[îi]t|ok(?:ay)?|h[ée]y?)\s*[,:]?\s*)*"
 
+stop_control_pattern = re.compile(
+    r"^(?:"
+    + lead_en + r"(?:stop\s+control(?:ling)?|stop\s+moving|hands\s+off)"
+    r"|"
+    + lead_fr + r"(?:arr[êe]te(?:r|z)?\s+le\s+contr[ôo]le|l[âa]che\s+la\s+souris)"
+    r")[\s,.:;!?-]*(.*)$",
+    re.IGNORECASE,
+)
+m = stop_control_pattern.match(text)
+if m:
+    print("STOP_CONTROL")
+    print(m.group(1).strip())
+    sys.exit(0)
+
+control_pattern = re.compile(
+    r"^(?:"
+    + lead_en +
+    r"(?:skydive|desktop\s+control|control\s+(?:the\s+|my\s+)?(?:desktop|screen))"
+    r"|"
+    + lead_fr +
+    r"(?:skydive|contr[ôo]le\s+(?:du\s+bureau|mon\s+[ée]cran|l'[ée]cran))"
+    r")(?:\s+(?:to|and|pour))?[\s,.:;!?-]*(.*)$",
+    re.IGNORECASE,
+)
+m = control_pattern.match(text)
+if m:
+    print("CONTROL")
+    print(m.group(1).strip())
+    sys.exit(0)
+
 sub_pattern = re.compile(
     r"^(?:"
     + lead_en +
@@ -693,15 +730,65 @@ run_subagent() {
     send_to_t3 "$payload" 0
 }
 
+run_control_goal() {
+    local goal="$1"
+    if [[ ${CONTROL_ENABLED:-1} -ne 1 ]]; then
+        notify "Desktop control is disabled in config"
+        speak "Desktop control is disabled in your config."
+        return 0
+    fi
+    if [[ ! -x $CONTROL_BIN ]]; then
+        log "ERROR: t3-chan-control not found at $CONTROL_BIN"
+        notify "Error: t3-chan-control not found"
+        speak "Desktop control is not installed."
+        return 1
+    fi
+    if [[ -z ${goal//[[:space:]]/} ]]; then
+        speak "Tell me what you want desktop control to do."
+        return 0
+    fi
+    log "starting Skydive desktop control: $goal"
+    notify "Skydive control: $goal"
+    bubble_send "USER [Control] $goal" </dev/null >/dev/null 2>&1 6>&- 8>&- 9>&- &
+    speak "On it, taking desktop control." --no-auto-hide --thinking-after --no-motion
+    local out="" rc=0
+    out=$(T3_CHAN_DATA_DIR="$DATA_DIR" \
+        T3_CHAN_VISION_URL="${T3_CHAN_VISION_URL:-}" \
+        T3_CHAN_VISION_MODEL="${T3_CHAN_VISION_MODEL:-}" \
+        "$CONTROL_BIN" run \
+        --backend "${T3_CHAN_VISION_BACKEND:-auto}" \
+        --max-steps "${CONTROL_MAX_STEPS:-15}" \
+        "$goal" 2>>"$LOG") || rc=$?
+    local summary
+    summary=$(python3 - "$out" "$rc" <<'EOF'
+import json, sys
+raw, rc = sys.argv[1].strip(), int(sys.argv[2])
+try:
+    d = json.loads(raw)
+except Exception:
+    print("Desktop control finished." if rc == 0 else "Desktop control ran into an error.")
+    sys.exit(0)
+if d.get("aborted_by_user"):
+    print("Yielded desktop control back to you.")
+elif d.get("ok") and d.get("done"):
+    reason = str(d.get("reason") or "").strip()
+    if reason and reason.lower() != "completed":
+        print(reason[:160])
+    else:
+        print("Desktop control finished.")
+else:
+    reason = str(d.get("reason") or "could not complete the task").strip()
+    print(f"Desktop control stopped: {reason[:140]}")
+EOF
+)
+    log "Skydive control result (rc=$rc): $summary"
+    speak "$summary"
+    return "$rc"
+}
+
 send_to_t3() {
     local transcript="$1"
     local force_new="${2:-0}"
-
-    if [[ -z $T3_BIN ]]; then
-        log "ERROR: t3 CLI not found"
-        notify "Error: t3 CLI not found"
-        return 1
-    fi
 
     local cmd_type rest
     {
@@ -709,6 +796,27 @@ send_to_t3() {
         IFS= read -r -d '' rest || true
     } < <(parse_voice_command "$transcript")
     rest="${rest%$'\n'}"
+
+    if [[ $cmd_type == "STOP_CONTROL" ]]; then
+        log "voice command STOP_CONTROL received"
+        if [[ -x $CONTROL_BIN ]]; then
+            T3_CHAN_DATA_DIR="$DATA_DIR" "$CONTROL_BIN" stop >/dev/null 2>&1 || true
+        fi
+        notify "Stopped desktop control"
+        speak "Stopped desktop control."
+        return 0
+    fi
+
+    if [[ $cmd_type == "CONTROL" ]]; then
+        run_control_goal "$rest"
+        return $?
+    fi
+
+    if [[ -z $T3_BIN ]]; then
+        log "ERROR: t3 CLI not found"
+        notify "Error: t3 CLI not found"
+        return 1
+    fi
 
     if [[ $cmd_type == "SUBAGENT" ]]; then
         run_subagent "$rest"
@@ -789,7 +897,7 @@ send_to_t3() {
     else
         local payload="$transcript"
         if [[ ${VOICE_HINT:-1} -eq 1 ]]; then
-            payload+=$'\n\n[Voice mode: always start with a short one-sentence summary first, then brief details if needed. Keep your reply concise and natural for text-to-speech. When asked for a sub-agent, use a nested sub-agent inside this chat—never open a new top-level thread unless explicitly asked for a new session—and if multiple sub-agents finish, merge them into one combined response instead of multiple short replies. If the user asks to open a new T3 session/conversation, launch it with t3_thread_launch and run `t3-chan set <new_thread_id>` so future voice messages go there. If the user asks to change the TTS voice, run `t3-chan voice list` and `t3-chan voice set <name>`. If the user asks about the on-screen anime character, use `t3-chan avatar` (show, hide, model <name>, auto-hide, always-on).]'
+            payload+=$'\n\n[Voice mode: always start with a short one-sentence summary first, then brief details if needed. Keep your reply concise and natural for text-to-speech. When asked for a sub-agent, use a nested sub-agent inside this chat—never open a new top-level thread unless explicitly asked for a new session—and if multiple sub-agents finish, merge them into one combined response instead of multiple short replies. If the user asks to open a new T3 session/conversation, launch it with t3_thread_launch and run `t3-chan set <new_thread_id>` so future voice messages go there. If the user asks to change the TTS voice, run `t3-chan voice list` and `t3-chan voice set <name>`. If the user asks about the on-screen anime character, use `t3-chan avatar` (show, hide, model <name>, auto-hide, always-on). For low-latency mouse, keyboard, and screen vision desktop control, use `t3-chan control` (move, click, drag, scroll, type, key, screenshot, run, stop, status).]'
         fi
         log "starting new thread in $T3_PROJECT: $transcript"
         notify "Message sent to T3"
@@ -1192,6 +1300,13 @@ show_status() {
     else
         echo "PTT daemon:    stopped"
     fi
+    if pgrep -f "t3-chan-control.*daemon" >/dev/null 2>&1; then
+        echo "Control daemon: running (pid $(pgrep -f "t3-chan-control.*daemon" | tr '\n' ' '))"
+    elif [[ -S $CONTROL_SOCK ]]; then
+        echo "Control daemon: running (socket $CONTROL_SOCK)"
+    else
+        echo "Control daemon: stopped"
+    fi
     if [[ -n $tid ]]; then
         echo "Active thread: $tid"
         if [[ -n $T3_BIN ]]; then
@@ -1229,6 +1344,7 @@ Usage:
   t3-chan say <text...>          Speak text using local Kokoro TTS
   t3-chan voice [list|set|preview|pick]
   t3-chan avatar [show|hide|toggle|animate|expr|model|auto-hide|always-on|on|off|bubble|status]
+  t3-chan control <cmd...>       Skydive low-latency mouse/keyboard/vision control (status|move|click|drag|scroll|type|key|screenshot|run|stop|benchmark)
   t3-chan stop-tts               Stop any active TTS playback
   t3-chan probe                  Interactively pick a mouse button or key for PTT
   t3-chan --version              Print version
@@ -1308,6 +1424,13 @@ case "${1:-status}" in
     avatar)
         shift
         manage_avatar "$@"
+        ;;
+    control)
+        shift
+        T3_CHAN_DATA_DIR="$DATA_DIR" \
+        T3_CHAN_VISION_URL="${T3_CHAN_VISION_URL:-}" \
+        T3_CHAN_VISION_MODEL="${T3_CHAN_VISION_MODEL:-}" \
+            exec "$CONTROL_BIN" "$@"
         ;;
     stop-tts)
         stop_tts

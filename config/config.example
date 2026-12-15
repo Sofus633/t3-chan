@@ -74,3 +74,15 @@ AVATAR_ENABLED=1
 AVATAR_AUTO_HIDE=1
 AVATAR_HIDE_DELAY=4
 BUBBLE_ENABLED=1
+
+# ── Skydive Desktop Control (Low-Latency /dev/uinput + Vision Loop) ─────────
+# Set CONTROL_ENABLED=0 to disable voice-triggered desktop control.
+CONTROL_ENABLED=1
+# Vision planner backend for `t3-chan control run`: auto, openai, gemini, t3, or mock.
+T3_CHAN_VISION_BACKEND="auto"
+# Optional OpenAI-compatible Vision API endpoint (e.g. local llama-server / Ollama / vLLM).
+T3_CHAN_VISION_URL=""
+# Optional vision model name (defaults to gpt-4o-mini for OpenAI, gemini-2.5-flash for Gemini).
+T3_CHAN_VISION_MODEL=""
+# Safety guardrail: maximum Observe->Plan->Act steps per autonomous goal.
+CONTROL_MAX_STEPS=15

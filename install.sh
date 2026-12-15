@@ -25,6 +25,7 @@ DO_SYSTEM_DEPS=1
 DO_WHISPER=1
 DO_TTS=1
 DO_AVATAR=1
+DO_CONTROL=1
 ACCEPT_LIVE2D_EULA=0
 DO_SYSTEMD=1
 COMPAT_SYMLINKS=0
@@ -59,6 +60,7 @@ Options:
   --no-whisper               Skip building whisper.cpp and downloading Whisper models
   --no-tts                   Skip Python venv and Kokoro-82M ONNX TTS setup
   --no-avatar                Skip Waifuland Live2D avatar and Wayland speech bubble (voice-only mode)
+  --no-control               Skip Skydive low-latency desktop control (t3-chan-control & daemon)
   --accept-live2d-eula       Acknowledge Live2D Cubism SDK proprietary license terms for Waifuland
   --no-systemd               Do not install/enable systemd user services
   --compat-t3-voice          Create t3-voice* compatibility symlinks alongside t3-chan*
@@ -78,6 +80,7 @@ while [[ $# -gt 0 ]]; do
         --no-whisper) DO_WHISPER=0 ;;
         --no-tts) DO_TTS=0 ;;
         --no-avatar) DO_AVATAR=0 ;;
+        --no-control) DO_CONTROL=0 ;;
         --accept-live2d-eula) ACCEPT_LIVE2D_EULA=1 ;;
         --no-systemd) DO_SYSTEMD=0 ;;
         --compat-t3-voice) COMPAT_SYMLINKS=1 ;;
@@ -168,22 +171,26 @@ install_system_deps() {
         arch)
             local pkgs=(git curl unzip cmake base-devel pkgconf python pipewire ffmpeg libnotify)
             [[ $DO_AVATAR -eq 1 ]] && pkgs+=(wayland wayland-protocols cairo pango libglvnd mesa)
+            [[ $DO_CONTROL -eq 1 ]] && pkgs+=(python-evdev python-pillow)
             run sudo pacman -S --needed --noconfirm "${pkgs[@]}"
             ;;
         debian)
             local pkgs=(git curl unzip cmake build-essential pkg-config python3 python3-venv python3-pip pipewire-bin ffmpeg libnotify-bin)
             [[ $DO_AVATAR -eq 1 ]] && pkgs+=(libwayland-dev wayland-protocols libcairo2-dev libpango1.0-dev libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dev)
+            [[ $DO_CONTROL -eq 1 ]] && pkgs+=(python3-evdev python3-pil)
             run sudo apt-get update
             run sudo apt-get install -y "${pkgs[@]}"
             ;;
         fedora)
             local pkgs=(git curl unzip cmake gcc gcc-c++ make pkgconf-pkg-config python3 pipewire-utils ffmpeg libnotify)
             [[ $DO_AVATAR -eq 1 ]] && pkgs+=(wayland-devel wayland-protocols-devel cairo-devel pango-devel mesa-libEGL-devel mesa-libGL-devel)
+            [[ $DO_CONTROL -eq 1 ]] && pkgs+=(python3-evdev python3-pillow)
             run sudo dnf install -y "${pkgs[@]}"
             ;;
         opensuse)
             local pkgs=(git curl unzip cmake gcc gcc-c++ make pkg-config python3 pipewire-tools ffmpeg libnotify-tools)
             [[ $DO_AVATAR -eq 1 ]] && pkgs+=(wayland-devel wayland-protocols-devel cairo-devel pango-devel Mesa-libEGL-devel Mesa-libGL-devel)
+            [[ $DO_CONTROL -eq 1 ]] && pkgs+=(python3-evdev python3-Pillow)
             run sudo zypper --non-interactive install "${pkgs[@]}"
             ;;
         nixos)
@@ -201,6 +208,13 @@ install_core_bins() {
     for f in t3-chan t3-chan-ptt t3-chan-tts; do
         run install -Dm755 "$REPO_DIR/bin/$f" "$BIN_DIR/$f"
     done
+    if [[ $DO_CONTROL -eq 1 ]]; then
+        run install -Dm755 "$REPO_DIR/bin/t3-chan-control" "$BIN_DIR/t3-chan-control"
+        run mkdir -p "$DATA_DIR/control"
+        for pyf in "$REPO_DIR"/control/*.py; do
+            run install -Dm644 "$pyf" "$DATA_DIR/control/$(basename "$pyf")"
+        done
+    fi
     run install -Dm755 "$REPO_DIR/doctor.sh" "$BIN_DIR/t3-chan-doctor"
 
     if [[ $COMPAT_SYMLINKS -eq 1 ]]; then
@@ -220,6 +234,9 @@ install_core_bins() {
                 sed -i "s|^BUBBLE_ENABLED=.*|BUBBLE_ENABLED=0|" "$CONFIG_DIR/config"
             elif [[ $ACCEPT_LIVE2D_EULA -ne 1 && $NON_INTERACTIVE -eq 1 ]]; then
                 sed -i "s|^AVATAR_ENABLED=.*|AVATAR_ENABLED=0|" "$CONFIG_DIR/config"
+            fi
+            if [[ $DO_CONTROL -eq 0 ]]; then
+                sed -i "s|^CONTROL_ENABLED=.*|CONTROL_ENABLED=0|" "$CONFIG_DIR/config"
             fi
         fi
         ok "Created default config at $CONFIG_DIR/config"
@@ -352,6 +369,9 @@ install_systemd() {
     info "Installing systemd user services to $SYSTEMD_DIR..."
     run mkdir -p "$SYSTEMD_DIR"
     install_unit t3-chan-ptt.service
+    if [[ $DO_CONTROL -eq 1 ]]; then
+        install_unit t3-chan-control.service
+    fi
     if [[ $DO_AVATAR -eq 1 ]]; then
         install_unit t3-chan-bubble.service
         if [[ -x "$BIN_DIR/waifuland" || $DRY_RUN -eq 1 ]]; then
@@ -360,6 +380,9 @@ install_systemd() {
     fi
     run systemctl --user daemon-reload || true
     run systemctl --user enable --now t3-chan-ptt.service || warn "Could not start t3-chan-ptt.service now"
+    if [[ $DO_CONTROL -eq 1 ]]; then
+        run systemctl --user enable --now t3-chan-control.service || warn "Could not start t3-chan-control.service now"
+    fi
     if [[ $DO_AVATAR -eq 1 ]]; then
         run systemctl --user enable --now t3-chan-bubble.service || true
         [[ -x "$BIN_DIR/waifuland" ]] && { run systemctl --user enable --now waifuland.service || true; }
