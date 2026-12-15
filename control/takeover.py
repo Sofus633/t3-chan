@@ -34,8 +34,34 @@ def _sysfs_name(path: str) -> str:
         return ""
 
 
+def _has_pointer_or_kbd_caps(event_path: str) -> bool:
+    """Detect physical mice & keyboards via sysfs capabilities (vendor-agnostic)."""
+    base = f"/sys/class/input/{os.path.basename(event_path)}/device/capabilities"
+    try:
+        rel_hex = open(f"{base}/rel").read().strip()
+        # Bits 0 (REL_X) and 1 (REL_Y) indicate a relative pointer/mouse
+        if int(rel_hex.split()[-1], 16) & 0x3 == 0x3:
+            return True
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        key_hex = open(f"{base}/key").read().strip()
+        # Bit 1 (KEY_ESC) or low key bits 1..30 indicate a real keyboard
+        low_word = int(key_hex.split()[-1], 16)
+        if (low_word & 0x2) and (low_word & 0x7FFFE) > 0xFF:
+            return True
+    except (OSError, ValueError, IndexError):
+        pass
+    return False
+
+
 def discover_physical_devices() -> list[tuple[str, str]]:
     """Return readable physical mouse/keyboard /dev/input/event* devices."""
+    by_id_targets: set[str] = set()
+    for pat in ("/dev/input/by-id/*-event-mouse", "/dev/input/by-id/*-event-kbd"):
+        for link in glob.glob(pat):
+            by_id_targets.add(os.path.realpath(link))
+
     out: list[tuple[str, str]] = []
     for path in sorted(glob.glob("/dev/input/event*")):
         name = _sysfs_name(path)
@@ -44,7 +70,8 @@ def discover_physical_devices() -> list[tuple[str, str]]:
             continue
         if VIRTUAL_POINTER_NAME in low or VIRTUAL_KBD_NAME in low or "t3-chan" in low:
             continue
-        if not any(tok in low for tok in ("mouse", "keyboard", "kbd", "pointer", "touchpad", "trackball", "gaming", "corsair", "logitech", "razer")):
+        real = os.path.realpath(path)
+        if real not in by_id_targets and not _has_pointer_or_kbd_caps(path):
             continue
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)

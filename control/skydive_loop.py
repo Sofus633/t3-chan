@@ -129,7 +129,7 @@ class GeminiVisionBackend(VisionBackend):
         self.timeout = timeout
 
     def plan(self, goal: str, frame: Frame | None, history: list[dict], window_info: dict) -> dict:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent?key={self.api_key}"
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
         hist_txt = json.dumps(history[-5:], separators=(",", ":")) if history else "[]"
         win_txt = json.dumps(window_info, separators=(",", ":"))
         parts: list[dict] = [
@@ -141,7 +141,14 @@ class GeminiVisionBackend(VisionBackend):
             "contents": [{"parts": parts}],
             "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
         }).encode("utf-8")
-        req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": self.api_key,
+            },
+        )
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         cands = data.get("candidates") or [{}]
@@ -314,9 +321,10 @@ def run_skydive_loop(
     steps_log: list[dict] = []
     prev_hash: int | None = None
     unchanged_streak = 0
+    bounded_steps = max(1, min(100, int(max_steps)))
 
     try:
-        for step_idx in range(1, max(1, max_steps) + 1):
+        for step_idx in range(1, bounded_steps + 1):
             frame: Frame | None = None
             cap_ms = 0.0
             if not skip_capture:
@@ -337,6 +345,10 @@ def run_skydive_loop(
             thought = str(plan.get("thought") or "").strip()
             done = bool(plan.get("done", False))
             actions = plan.get("actions") or []
+            if not isinstance(actions, list):
+                actions = []
+            elif len(actions) > 100:
+                actions = actions[:100]
             if say:
                 _notify_bubble(say)
 

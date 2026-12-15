@@ -231,25 +231,28 @@ class InputEngine:
         abort_event: threading.Event | None = None,
     ) -> tuple[int, int]:
         ux, uy = self.geometry.to_uinput_abs(x, y, coord_space=coord_space, abs_max=ABS_MAX)
-        with self._lock:
-            if smooth and duration_ms > 8:
-                steps = max(4, min(60, int(duration_ms / 8)))
+        duration_ms = max(0.0, min(5000.0, float(duration_ms)))
+        if smooth and duration_ms > 8:
+            steps = max(4, min(60, int(duration_ms / 8)))
+            with self._lock:
                 sx, sy = self._last_ux, self._last_uy
-                step_dt = (duration_ms / 1000.0) / steps
-                for i in range(1, steps + 1):
-                    if abort_event and abort_event.is_set():
-                        raise AbortedByUser("Aborted during smooth move")
-                    t = i / steps
-                    # Cubic ease-out for crisp Skydive-like pointer motion
-                    ease = 1.0 - (1.0 - t) ** 3
-                    cx = int(round(sx + (ux - sx) * ease))
-                    cy = int(round(sy + (uy - sy) * ease))
-                    self._write_abs(cx, cy)
-                    if not self.dry_run:
-                        time.sleep(step_dt)
-            else:
+            step_dt = (duration_ms / 1000.0) / steps
+            for i in range(1, steps + 1):
                 if abort_event and abort_event.is_set():
-                    raise AbortedByUser("Aborted before move")
+                    raise AbortedByUser("Aborted during smooth move")
+                t = i / steps
+                # Cubic ease-out for crisp Skydive-like pointer motion
+                ease = 1.0 - (1.0 - t) ** 3
+                cx = int(round(sx + (ux - sx) * ease))
+                cy = int(round(sy + (uy - sy) * ease))
+                with self._lock:
+                    self._write_abs(cx, cy)
+                if not self.dry_run:
+                    time.sleep(step_dt)
+        else:
+            if abort_event and abort_event.is_set():
+                raise AbortedByUser("Aborted before move")
+            with self._lock:
                 self._write_abs(ux, uy)
         return (ux, uy)
 
@@ -278,8 +281,9 @@ class InputEngine:
             if not self.dry_run:
                 time.sleep(0.004)
         code = self._button_code(button)
+        clamped_count = max(1, min(10, int(count)))
         with self._lock:
-            for i in range(max(1, int(count))):
+            for i in range(clamped_count):
                 if abort_event and abort_event.is_set():
                     self._release_all_locked()
                     raise AbortedByUser("Aborted during click")
@@ -314,7 +318,7 @@ class InputEngine:
                 self._held_buttons.add(code)
                 time.sleep(0.015)
         try:
-            self.move(x2, y2, coord_space=coord_space, smooth=True, duration_ms=max(24.0, duration_ms), abort_event=abort_event)
+            self.move(x2, y2, coord_space=coord_space, smooth=True, duration_ms=max(24.0, min(5000.0, float(duration_ms))), abort_event=abort_event)
         finally:
             with self._lock:
                 if not self.dry_run and self._pointer is not None:
@@ -412,6 +416,10 @@ class InputEngine:
         abort_event: threading.Event | None = None,
     ) -> list[dict]:
         """Execute a Skydive-style micro-action burst with per-step abort checks."""
+        if not isinstance(actions, list):
+            raise ValueError("'actions' must be a list")
+        if len(actions) > 100:
+            raise ValueError("Batch exceeds max 100 actions")
         results: list[dict] = []
         min_gap = 1.0 / self.max_actions_per_sec
         for act in actions:
