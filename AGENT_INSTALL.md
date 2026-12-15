@@ -100,7 +100,7 @@ cd t3-chan
 
 Optional flags:
 - `--whisper-model base` (faster/smaller on low-CPU machines; default `small`)
-- `--no-control` (skip Skydive `/dev/uinput` desktop control binary, Python deps, and `t3-chan-control.service`)
+- `--no-control` (skip Pilot `/dev/uinput` desktop control binary, Python deps, and `t3-chan-control.service`)
 - `--compat-t3-voice` (also creates `t3-voice*` symlinks for legacy scripts)
 - `--dry-run` (verify exact commands first)
 
@@ -114,7 +114,7 @@ If `id -nG` does **not** include `input`:
 sudo usermod -aG input "$USER"
 ```
 
-For Skydive desktop control (`t3-chan-control`), `/dev/uinput` must also be writable by your user. If `test -w /dev/uinput` fails on your distro, install a udev rule:
+For Pilot desktop control (`t3-chan-control`), `/dev/uinput` must also be writable by your user. If `test -w /dev/uinput` fails on your distro, install a udev rule:
 
 ```bash
 echo 'KERNEL=="uinput", GROUP="input", MODE="0660", OPTIONS+="static_node=uinput"' | sudo tee /etc/udev/rules.d/99-t3-chan-uinput.rules

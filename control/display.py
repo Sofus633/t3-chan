@@ -47,7 +47,7 @@ class DesktopGeometry:
 
         coord_space:
           - "focused": pixel coordinates relative to the focused monitor (0..W, 0..H)
-          - "norm1000": normalized 0..1000 coordinates on the focused monitor (Skydive / VLM standard)
+          - "norm1000": normalized 0..1000 coordinates on the focused monitor (VLM / Pilot standard)
           - "norm1": normalized 0.0..1.0 coordinates on the focused monitor
           - "global": logical desktop pixel coordinates across all monitors
         """

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CLI entrypoint for t3-chan Skydive-style ultra-low-latency desktop control."""
+"""CLI entrypoint for t3-chan Pilot ultra-low-latency desktop control."""
 from __future__ import annotations
 
 import argparse
@@ -21,7 +21,7 @@ for candidate in (REPO_ROOT, DATA_DIR):
 from control import __version__  # noqa: E402
 from control.daemon import ControlClient, ControlDaemon, DEFAULT_SOCK  # noqa: E402
 from control.input_engine import InputEngine  # noqa: E402
-from control.skydive_loop import resolve_backend, run_skydive_loop  # noqa: E402
+from control.pilot_loop import resolve_backend, run_pilot_loop  # noqa: E402
 from control.vision import capture_frame  # noqa: E402
 
 
@@ -41,7 +41,7 @@ def _send_batch(actions: list[dict], sock: str, dry_run: bool) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="t3-chan-control",
-        description="Skydive-style ultra-low-latency mouse, keyboard, and vision control for t3-chan",
+        description="Pilot ultra-low-latency mouse, keyboard, and vision control for t3-chan",
     )
     parser.add_argument("--version", action="version", version=f"t3-chan-control {__version__}")
     parser.add_argument("--sock", default=DEFAULT_SOCK, help="Control daemon Unix socket path")
@@ -98,7 +98,7 @@ def main() -> int:
     p_shot.add_argument("--max-width", type=int, default=1280)
     p_shot.add_argument("--grid", action="store_true", help="Overlay 0..1000 coordinate grid")
 
-    p_run = sub.add_parser("run", help="Run Skydive autonomous Observe->Plan->Act loop for a goal")
+    p_run = sub.add_parser("run", help="Run Pilot autonomous Observe->Plan->Act loop for a goal")
     p_run.add_argument("goal", nargs="+")
     p_run.add_argument("--backend", default="auto", choices=["auto", "openai", "gemini", "t3", "mock"])
     p_run.add_argument("--max-steps", type=int, default=15)
@@ -202,7 +202,7 @@ def main() -> int:
     if args.cmd == "run":
         goal_str = " ".join(args.goal).strip()
         backend = resolve_backend(args.backend)
-        res = run_skydive_loop(
+        res = run_pilot_loop(
             goal=goal_str,
             backend=backend,
             max_steps=args.max_steps,

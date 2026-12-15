@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Comprehensive automated unittest suite for t3-chan v2.0 Skydive desktop control."""
+"""Comprehensive automated unittest suite for t3-chan v2.0 Pilot desktop control."""
 from __future__ import annotations
 
 import json
@@ -19,7 +19,7 @@ if REPO_ROOT not in sys.path:
 from control.daemon import ControlClient, ControlDaemon
 from control.display import DesktopGeometry, OutputRect, _build_geometry
 from control.input_engine import ABS_MAX, AbortedByUser, InputEngine
-from control.skydive_loop import MockVisionBackend, extract_json_object, run_skydive_loop
+from control.pilot_loop import MockVisionBackend, extract_json_object, run_pilot_loop
 from control.takeover import EV_KEY, EV_REL, KEY_ESC, REL_X, REL_Y, TakeoverMonitor
 from control.vision import HAS_PIL, compute_dhash, draw_norm1000_grid, hamming_distance
 
@@ -114,7 +114,7 @@ class TestInputEngineDryRun(unittest.TestCase):
         self.assertEqual(self.engine._last_ux, round(0.9 * ABS_MAX))
         self.engine.scroll(dy=-3, dx=1, x=500, y=500, coord_space="norm1000")
         self.engine.key("ctrl+c")
-        self.engine.type_text("Hello Skydive!")
+        self.engine.type_text("Hello Pilot!")
 
     def test_execute_batch_all_ops(self):
         batch = [
@@ -305,7 +305,7 @@ class TestControlDaemonAndClient(unittest.TestCase):
         self.assertIn("Invalid JSON", err["error"])
 
 
-class TestSkydiveLoop(unittest.TestCase):
+class TestPilotLoop(unittest.TestCase):
     def test_extract_json_object_variants(self):
         plain = '{"done": true, "actions": []}'
         self.assertEqual(extract_json_object(plain), {"done": True, "actions": []})
@@ -316,9 +316,9 @@ class TestSkydiveLoop(unittest.TestCase):
         prose = 'Looking at screen... {"thought": "click", "done": true, "actions": []} Thanks!'
         self.assertEqual(extract_json_object(prose)["thought"], "click")
 
-    def test_run_skydive_loop_happy_path(self):
+    def test_run_pilot_loop_happy_path(self):
         backend = MockVisionBackend()
-        res = run_skydive_loop(
+        res = run_pilot_loop(
             goal="Click the center button",
             backend=backend,
             max_steps=5,
@@ -331,14 +331,14 @@ class TestSkydiveLoop(unittest.TestCase):
         self.assertEqual(len(res.steps), 2)
         self.assertEqual(res.steps[0]["actions"], 2)
 
-    def test_run_skydive_loop_max_steps_limit(self):
+    def test_run_pilot_loop_max_steps_limit(self):
         never_done = MockVisionBackend(
             script=[
                 {"thought": f"step {i}", "say": "", "done": False, "actions": [{"op": "move", "x": 100 + i, "y": 100, "coord_space": "norm1000"}]}
                 for i in range(10)
             ]
         )
-        res = run_skydive_loop(
+        res = run_pilot_loop(
             goal="Never finishing task",
             backend=never_done,
             max_steps=3,
@@ -373,7 +373,7 @@ class TestVoiceCommandRouting(unittest.TestCase):
 
     def test_control_commands_require_explicit_prefix(self):
         for phrase, expected_goal in (
-            ("skydive open settings", "open settings"),
+            ("pilot open settings", "open settings"),
             ("Hey desktop control click the submit button", "click the submit button"),
             ("control desktop scroll down", "scroll down"),
             ("control my screen open terminal", "open terminal"),

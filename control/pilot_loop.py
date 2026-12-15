@@ -1,4 +1,4 @@
-"""OpenAI Skydive-inspired real-time Observe -> Plan -> Act desktop control loop.
+"""Real-time Pilot Observe -> Plan -> Act desktop control loop.
 
 Features:
 - Sub-second observe/act cycles with batched micro-actions (click + type + enter in one turn)
@@ -25,7 +25,7 @@ from .input_engine import AbortedByUser, InputEngine
 from .takeover import TakeoverMonitor
 from .vision import Frame, capture_frame, hamming_distance
 
-SYSTEM_PROMPT = """You are t3-chan Skydive, an ultra-low-latency desktop control agent on Linux.
+SYSTEM_PROMPT = """You are t3-chan Pilot, an ultra-low-latency desktop control agent on Linux.
 You see the user's focused monitor (coordinates normalized to 0..1000 on both X and Y axes;
 0,0 is top-left and 1000,1000 is bottom-right).
 
@@ -273,7 +273,7 @@ def resolve_backend(name: str = "auto") -> VisionBackend:
 
 
 @dataclass
-class SkydiveResult:
+class PilotResult:
     ok: bool
     done: bool
     aborted_by_user: bool
@@ -292,7 +292,7 @@ class SkydiveResult:
         }
 
 
-def run_skydive_loop(
+def run_pilot_loop(
     goal: str,
     backend: VisionBackend,
     max_steps: int = 15,
@@ -300,8 +300,8 @@ def run_skydive_loop(
     draw_grid: bool = True,
     sock_path: str = DEFAULT_SOCK,
     skip_capture: bool = False,
-) -> SkydiveResult:
-    """Execute the real-time Skydive Observe -> Plan -> Act loop."""
+) -> PilotResult:
+    """Execute the real-time Pilot Observe -> Plan -> Act loop."""
     t_start = time.perf_counter()
     client = ControlClient(sock_path=sock_path)
     use_daemon = (not dry_run) and client.is_running()
@@ -358,7 +358,7 @@ def run_skydive_loop(
                     resp = client.call({"op": "batch", "actions": actions})
                     act_ms = float(resp.get("total_ms", 0.0))
                     if resp.get("aborted_by_user"):
-                        return SkydiveResult(
+                        return PilotResult(
                             ok=False,
                             done=False,
                             aborted_by_user=True,
@@ -367,7 +367,7 @@ def run_skydive_loop(
                             total_ms=round((time.perf_counter() - t_start) * 1000.0, 2),
                         )
                     if not resp.get("ok"):
-                        return SkydiveResult(
+                        return PilotResult(
                             ok=False,
                             done=False,
                             aborted_by_user=False,
@@ -382,7 +382,7 @@ def run_skydive_loop(
                     try:
                         local_engine.execute_batch(actions, abort_event=local_takeover.abort_event)
                     except AbortedByUser as e:
-                        return SkydiveResult(
+                        return PilotResult(
                             ok=False,
                             done=False,
                             aborted_by_user=True,
@@ -406,7 +406,7 @@ def run_skydive_loop(
             })
 
             if done:
-                return SkydiveResult(
+                return PilotResult(
                     ok=True,
                     done=True,
                     aborted_by_user=False,
@@ -416,7 +416,7 @@ def run_skydive_loop(
                 )
 
             if unchanged_streak >= 3:
-                return SkydiveResult(
+                return PilotResult(
                     ok=False,
                     done=False,
                     aborted_by_user=False,
@@ -425,7 +425,7 @@ def run_skydive_loop(
                     total_ms=round((time.perf_counter() - t_start) * 1000.0, 2),
                 )
 
-        return SkydiveResult(
+        return PilotResult(
             ok=False,
             done=False,
             aborted_by_user=False,

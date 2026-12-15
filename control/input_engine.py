@@ -1,6 +1,6 @@
 """Sub-millisecond kernel-level virtual mouse & keyboard engine via /dev/uinput.
 
-Designed for OpenAI Skydive-style real-time desktop control on Linux (Wayland & X11):
+Designed for Real-time Pilot desktop control on Linux (Wayland & X11):
 - Persistent virtual absolute tablet + relative mouse + scroll wheel (0ms spawn overhead)
 - Persistent virtual keyboard with automatic `wtype` fallback for non-ASCII Unicode text
 - Instant abort checking between every micro-step + emergency release_all()
@@ -241,7 +241,7 @@ class InputEngine:
                 if abort_event and abort_event.is_set():
                     raise AbortedByUser("Aborted during smooth move")
                 t = i / steps
-                # Cubic ease-out for crisp Skydive-like pointer motion
+                # Cubic ease-out for crisp smooth pointer motion
                 ease = 1.0 - (1.0 - t) ** 3
                 cx = int(round(sx + (ux - sx) * ease))
                 cy = int(round(sy + (uy - sy) * ease))
@@ -415,7 +415,7 @@ class InputEngine:
         actions: list[dict],
         abort_event: threading.Event | None = None,
     ) -> list[dict]:
-        """Execute a Skydive-style micro-action burst with per-step abort checks."""
+        """Execute a low-latency micro-action burst with per-step abort checks."""
         if not isinstance(actions, list):
             raise ValueError("'actions' must be a list")
         if len(actions) > 100:

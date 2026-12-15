@@ -75,7 +75,7 @@ AVATAR_AUTO_HIDE=1
 AVATAR_HIDE_DELAY=4
 BUBBLE_ENABLED=1
 
-# ── Skydive Desktop Control (Low-Latency /dev/uinput + Vision Loop) ─────────
+# ── Pilot Desktop Control (Low-Latency /dev/uinput + Vision Loop) ─────────
 # Set CONTROL_ENABLED=0 to disable voice-triggered desktop control.
 CONTROL_ENABLED=1
 # Vision planner backend for `t3-chan control run`: auto, openai, gemini, t3, or mock.

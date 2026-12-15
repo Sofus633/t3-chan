@@ -107,7 +107,7 @@ if [[ ${AVATAR_ENABLED:-1} -eq 1 ]]; then
     fi
 fi
 
-# 7. Skydive Desktop Control (/dev/uinput, evdev/PIL, screenshot backend)
+# 7. Pilot Desktop Control (/dev/uinput, evdev/PIL, screenshot backend)
 if [[ ${CONTROL_ENABLED:-1} -eq 1 ]]; then
     if [[ -w /dev/uinput ]]; then
         ok "/dev/uinput is writable (zero-spawn kernel input ready)"

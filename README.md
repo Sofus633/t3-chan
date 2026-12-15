@@ -3,7 +3,7 @@
 > [!NOTE]
 > This project has not been human-tested end-to-end yet. Early testers are very welcome to try it out and open an issue or pull request at https://github.com/Sofus633/t3-chan/issues to report bugs or request fixes.
 
-**Local voice assistant, push-to-talk daemon, neural TTS, Wayland speech bubble, Live2D anime avatar, and Skydive-style ultra-low-latency desktop control bridge for [T3 Code](https://t3.codes) on Linux.**
+**Local voice assistant, push-to-talk daemon, neural TTS, Wayland speech bubble, Live2D anime avatar, and Pilot ultra-low-latency desktop control bridge for [T3 Code](https://t3.codes) on Linux.**
 
 Hold a mouse button (or key), speak naturally in English or French, and `t3-chan` transcribes locally with **whisper.cpp**, routes your request into your active **T3 Code** thread (or spawns nested sub-agents / autonomous desktop control), and speaks the reply locally using **Kokoro-82M ONNX** with real-time 30 fps Live2D lip-sync and word-synced Wayland captions.
 
@@ -33,7 +33,7 @@ Common flags:
 # Voice-only mode (no Live2D avatar or Wayland speech bubble — works on GNOME / X11 too)
 ./install.sh --no-avatar
 
-# Skip Skydive desktop control (mouse/keyboard/vision daemon)
+# Skip Pilot desktop control (mouse/keyboard/vision daemon)
 ./install.sh --no-control
 
 # Non-interactive full install (includes Waifuland Live2D after reviewing Live2D SDK terms)
@@ -78,7 +78,7 @@ t3-chan status
 | `t3-chan-ptt` | `bin/t3-chan-ptt` | Low-level Linux `evdev` push-to-talk daemon with micro-switch release debounce & interactive `--probe` |
 | `t3-chan-tts` | `bin/t3-chan-tts` | Local Kokoro-82M ONNX neural TTS, sentence pipelining, `pw-play` audio, 30 fps Waifuland lip-sync, word-synced captions |
 | `t3-chan-bubble` | `bubble/t3-chan-bubble.c` | Native C Wayland (`wlr-layer-shell` + Cairo/Pango) speech bubble that follows your Live2D character at 20 Hz while visible and sleeps at 0% CPU when hidden |
-| `t3-chan-control` | `bin/t3-chan-control` + `control/` | **v2.0 Skydive-style desktop control**: persistent hot `/dev/uinput` daemon (zero spawn overhead), multi-monitor Wayland coordinate mapping, instant physical human-takeover & `ESC` panic abort, fast screen capture, and Observe→Plan→Act vision loop |
+| `t3-chan-control` | `bin/t3-chan-control` + `control/` | **v2.0 Pilot desktop control**: persistent hot `/dev/uinput` daemon (zero spawn overhead), multi-monitor Wayland coordinate mapping, instant physical human-takeover & `ESC` panic abort, fast screen capture, and Observe→Plan→Act vision loop |
 | `Waifuland` | Installed to `~/.local/share/t3-chan/waifuland` | Optional Live2D Cubism Wayland overlay (`wlr-layer-shell` + EGL) with auto-hide (0% idle GPU overhead) |
 
 ---
@@ -106,12 +106,12 @@ Start a voice recording with any of these prefixes:
 - **"New session ..."** / **"Nouvelle session ..."** — opens a fresh T3 Code conversation.
 - **"Sub-agent ..."** / **"Sous-agent ..."** — delegates the request to a nested sub-agent inside the current chat.
 - **"Queue ..."** / **"En file ..."** — queues the message directly onto the active thread.
-- **"Skydive ..."** / **"Desktop control ..."** / **"Control desktop ..."** / **"Control my screen ..."** — runs the Skydive autonomous desktop control loop for your spoken goal.
+- **"Pilot ..."** / **"Desktop control ..."** / **"Control desktop ..."** / **"Control my screen ..."** — runs the Pilot autonomous desktop control loop for your spoken goal.
 - **"Stop control"** / **"Stop moving"** / **"Hands off"** / **"Arrête le contrôle"** — immediately aborts active desktop control and releases all virtual keys/buttons.
 
 ---
 
-## v2.0 Skydive-Style Desktop Control
+## v2.0 Pilot Desktop Control
 
 `t3-chan control` brings sub-millisecond Linux desktop automation inspired by real-time vision-action loops:
 

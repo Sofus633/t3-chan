@@ -60,7 +60,7 @@ Options:
   --no-whisper               Skip building whisper.cpp and downloading Whisper models
   --no-tts                   Skip Python venv and Kokoro-82M ONNX TTS setup
   --no-avatar                Skip Waifuland Live2D avatar and Wayland speech bubble (voice-only mode)
-  --no-control               Skip Skydive low-latency desktop control (t3-chan-control & daemon)
+  --no-control               Skip Pilot low-latency desktop control (t3-chan-control & daemon)
   --accept-live2d-eula       Acknowledge Live2D Cubism SDK proprietary license terms for Waifuland
   --no-systemd               Do not install/enable systemd user services
   --compat-t3-voice          Create t3-voice* compatibility symlinks alongside t3-chan*

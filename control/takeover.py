@@ -1,4 +1,4 @@
-"""Instant physical human-takeover monitor (Skydive safety guarantee).
+"""Instant physical human-takeover monitor (Pilot safety guarantee).
 
 Watches physical /dev/input/event* mouse and keyboard streams (ignoring our own
 virtual t3-chan-uinput-* devices). The instant the human physically moves their

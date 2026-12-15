@@ -520,10 +520,10 @@ if m:
 control_pattern = re.compile(
     r"^(?:"
     + lead_en +
-    r"(?:skydive|desktop\s+control|control\s+(?:the\s+|my\s+)?(?:desktop|screen))"
+    r"(?:pilot|desktop\s+control|control\s+(?:the\s+|my\s+)?(?:desktop|screen))"
     r"|"
     + lead_fr +
-    r"(?:skydive|contr[ôo]le\s+(?:du\s+bureau|mon\s+[ée]cran|l'[ée]cran))"
+    r"(?:pilot|contr[ôo]le\s+(?:du\s+bureau|mon\s+[ée]cran|l'[ée]cran))"
     r")(?:\s+(?:to|and|pour))?[\s,.:;!?-]*(.*)$",
     re.IGNORECASE,
 )
@@ -747,8 +747,8 @@ run_control_goal() {
         speak "Tell me what you want desktop control to do."
         return 0
     fi
-    log "starting Skydive desktop control: $goal"
-    notify "Skydive control: $goal"
+    log "starting Pilot desktop control: $goal"
+    notify "Pilot control: $goal"
     bubble_send "USER [Control] $goal" </dev/null >/dev/null 2>&1 6>&- 8>&- 9>&- &
     speak "On it, taking desktop control." --no-auto-hide --thinking-after --no-motion
     local out="" rc=0
@@ -781,7 +781,7 @@ else:
     print(f"Desktop control stopped: {reason[:140]}")
 EOF
 )
-    log "Skydive control result (rc=$rc): $summary"
+    log "Pilot control result (rc=$rc): $summary"
     speak "$summary"
     return "$rc"
 }
@@ -1344,7 +1344,7 @@ Usage:
   t3-chan say <text...>          Speak text using local Kokoro TTS
   t3-chan voice [list|set|preview|pick]
   t3-chan avatar [show|hide|toggle|animate|expr|model|auto-hide|always-on|on|off|bubble|status]
-  t3-chan control <cmd...>       Skydive low-latency mouse/keyboard/vision control (status|move|click|drag|scroll|type|key|screenshot|run|stop|benchmark)
+  t3-chan control <cmd...>       Pilot low-latency mouse/keyboard/vision control (status|move|click|drag|scroll|type|key|screenshot|run|stop|benchmark)
   t3-chan stop-tts               Stop any active TTS playback
   t3-chan probe                  Interactively pick a mouse button or key for PTT
   t3-chan --version              Print version
