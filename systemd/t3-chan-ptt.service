@@ -1,0 +1,12 @@
+[Unit]
+Description=t3-chan evdev push-to-talk daemon
+After=graphical-session.target pipewire.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/t3-chan-ptt
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

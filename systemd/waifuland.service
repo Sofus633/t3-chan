@@ -1,0 +1,12 @@
+[Unit]
+Description=Waifuland Live2D Wayland avatar overlay for t3-chan
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/waifuland
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

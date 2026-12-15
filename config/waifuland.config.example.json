@@ -1,0 +1,9 @@
+{
+    "default_model": "Mao",
+    "emotion_timeout": 5,
+    "model_scale": 0.75,
+    "model_x": 0.65,
+    "model_y": -0.25,
+    "window_width": 1920,
+    "window_height": 1080
+}

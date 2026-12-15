@@ -1,0 +1,76 @@
+# t3-chan configuration
+# Location: ${XDG_CONFIG_HOME:-$HOME/.config}/t3-chan/config
+# Edit this file and restart t3-chan-ptt (`systemctl --user restart t3-chan-ptt`),
+# or run `t3-chan probe` to interactively pick your push-to-talk button.
+
+# ── Persona & Display ───────────────────────────────────────────────────────
+# Display name shown in the speech bubble and used for optional ack prompts.
+PERSONA_NAME="T3-chan"
+
+# ── Mouse / Keyboard Push-to-Talk Button ────────────────────────────────────
+# Substring matched against /dev/input/by-id/* or sysfs device names.
+# Leave empty to auto-detect the first readable mouse, or run `t3-chan probe`.
+PTT_MATCH=""
+# Explicit device path (e.g. /dev/input/by-id/usb-...-event-mouse). Takes priority over PTT_MATCH.
+PTT_DEVICE=""
+# Common mouse button codes:
+#   274 = BTN_MIDDLE (wheel click)
+#   275 = BTN_SIDE   (thumb Back)
+#   276 = BTN_EXTRA  (thumb Forward)
+PTT_KEYCODE=275
+PTT_KEYNAME="BTN_SIDE (Thumb Back)"
+# Contact bounce tolerance on button release (milliseconds).
+PTT_DEBOUNCE_MS=250
+
+# ── T3 Code Target ──────────────────────────────────────────────────────────
+# Default project directory or T3 project ID when starting a new voice thread.
+T3_PROJECT="$HOME"
+# Optional provider & model override for new threads (leave empty to use your T3 project default).
+T3_PROVIDER=""
+T3_MODEL=""
+# Append a concise voice-mode instruction on the first message of a new voice thread.
+VOICE_HINT=1
+# If the active voice thread is busy, route new speech to a parallel sub-agent (1) or queue (0).
+BUSY_DEFAULT_SUBAGENT=0
+
+# ── Speech-to-Text (whisper.cpp) ────────────────────────────────────────────
+# Directory containing whisper.cpp (or set WHISPER_CLI directly to any whisper-cli binary).
+WHISPER_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/t3-chan/whisper.cpp"
+WHISPER_CLI=""
+WHISPER_MODEL="${XDG_DATA_HOME:-$HOME/.local/share}/t3-chan/whisper.cpp/models/ggml-small.bin"
+WHISPER_VAD_MODEL="${XDG_DATA_HOME:-$HOME/.local/share}/t3-chan/whisper.cpp/models/ggml-silero-v6.2.0.bin"
+# "auto" detects language automatically, or set "en", "fr", "de", "es", "ja", etc.
+WHISPER_LANG="auto"
+# PipeWire microphone node name (empty = system default microphone).
+WHISPER_MIC=""
+# CPU threads for whisper-cli (0 = auto-detect based on CPU cores).
+WHISPER_THREADS=0
+WHISPER_AUDIO_CTX=0
+
+# ── Local Neural Text-to-Speech (Kokoro-82M ONNX) ───────────────────────────
+TTS_ENABLED=1
+# "auto" detects English vs French, or lock to "en" or "fr".
+TTS_LANG="en"
+# Built-in presets: anime, anime_kawaii, anime_bright, anime_soft, anime_fr
+# Or any Kokoro voice / weighted blend (e.g. "af_heart:0.6+af_bella:0.4").
+TTS_VOICE_EN="anime"
+TTS_VOICE_FR="anime_fr"
+TTS_SPEED="1.10"
+TTS_MAX_CHARS=1200
+
+# Optional instant acknowledgement phrase spoken while T3 thinks.
+TTS_ACK_ENABLED=1
+# Optional local OpenAI-compatible endpoint (e.g. Ollama / llama-server) for dynamic acks.
+# Leave empty to use built-in zero-latency phrase fallbacks.
+TTS_ACK_LLM_URL=""
+TTS_ACK_LLM_MODEL=""
+# Optional extra JSON field for servers that support it (e.g. "none"); leave empty for Ollama/generic.
+TTS_ACK_REASONING_EFFORT=""
+
+# ── On-Screen Live2D Anime Avatar (Waifuland) & Speech Bubble ───────────────
+# Set AVATAR_ENABLED=0 for headless/voice-only mode.
+# AVATAR_AUTO_HIDE=1 shows the avatar only while listening/speaking (zero idle GPU overhead).
+AVATAR_ENABLED=1
+AVATAR_AUTO_HIDE=1
+AVATAR_HIDE_DELAY=4
+BUBBLE_ENABLED=1

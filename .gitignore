@@ -1,0 +1,34 @@
+# Compiled binaries & build artifacts
+bubble/t3-chan-bubble
+bubble/*.o
+bubble/*-protocol.c
+bubble/*-client-protocol.h
+build/
+
+# Python caches & virtualenvs
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+
+# Downloaded models & third-party checkouts (installed to XDG_DATA_HOME)
+models/
+*.onnx
+*.bin
+*.gguf
+*.wav
+waifuland/
+whisper.cpp/
+CubismSdkForNative*/
+
+# Local/user configs & runtime state
+config/config
+*.sock
+*.pid
+*.lock
+*.log
+.env
+.DS_Store
