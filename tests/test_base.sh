@@ -66,7 +66,7 @@ else
 fi
 
 if XDG_CONFIG_HOME="$TMP_ROOT/cfg" XDG_DATA_HOME="$TMP_ROOT/data" \
-   "$REPO_DIR/install.sh" --uninstall --prefix "$TMP_ROOT/local" --data-dir "$TMP_ROOT/data/t3-chan" >/dev/null 2>&1; then
+   "$REPO_DIR/install.sh" --uninstall --no-systemd --prefix "$TMP_ROOT/local" --data-dir "$TMP_ROOT/data/t3-chan" >/dev/null 2>&1; then
     if [[ ! -e "$TMP_ROOT/local/bin/t3-chan" && -f "$TMP_ROOT/cfg/t3-chan/config" ]]; then
         ok "uninstall removes binaries while preserving user config"
     else

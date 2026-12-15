@@ -321,13 +321,14 @@ avatar_bump_gen() {
 }
 
 avatar_ensure_running() {
-    [[ -S $WAIFULAND_SOCK ]] && return 0
+    avatar_ipc '{"command":"get_status"}' >/dev/null 2>&1 && return 0
+    rm -f "$WAIFULAND_SOCK" 2>/dev/null || true
     systemctl --user start waifuland.service >/dev/null 2>&1 || true
     for _ in {1..30}; do
-        [[ -S $WAIFULAND_SOCK ]] && return 0
+        avatar_ipc '{"command":"get_status"}' >/dev/null 2>&1 && return 0
         sleep 0.1
     done
-    [[ -S $WAIFULAND_SOCK ]]
+    avatar_ipc '{"command":"get_status"}' >/dev/null 2>&1
 }
 
 avatar_ipc() {

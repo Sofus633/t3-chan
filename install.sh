@@ -129,20 +129,22 @@ detect_compositor() {
 }
 
 do_uninstall() {
-    info "Uninstalling t3-chan from $BIN_DIR and $SYSTEMD_DIR..."
-    for svc in t3-chan-ptt.service t3-chan-bubble.service waifuland.service; do
+    info "Uninstalling t3-chan from $BIN_DIR..."
+    if [[ $DO_SYSTEMD -eq 1 ]]; then
+        for svc in t3-chan-ptt.service t3-chan-bubble.service t3-chan-control.service waifuland.service; do
+            if command -v systemctl >/dev/null 2>&1; then
+                run systemctl --user disable --now "$svc" 2>/dev/null || true
+            fi
+            run rm -f "$SYSTEMD_DIR/$svc"
+        done
         if command -v systemctl >/dev/null 2>&1; then
-            run systemctl --user disable --now "$svc" 2>/dev/null || true
+            run systemctl --user daemon-reload 2>/dev/null || true
         fi
-        run rm -f "$SYSTEMD_DIR/$svc"
-    done
-    if command -v systemctl >/dev/null 2>&1; then
-        run systemctl --user daemon-reload 2>/dev/null || true
     fi
-    for b in t3-chan t3-chan-ptt t3-chan-tts t3-chan-bubble t3-chan-doctor t3-voice t3-voice-ptt t3-voice-tts t3-voice-bubble waifuland waifuland-ctl; do
+    for b in t3-chan t3-chan-ptt t3-chan-tts t3-chan-bubble t3-chan-control t3-chan-doctor t3-voice t3-voice-ptt t3-voice-tts t3-voice-bubble waifuland waifuland-ctl; do
         run rm -f "$BIN_DIR/$b"
     done
-    ok "Removed t3-chan binaries and systemd services."
+    ok "Removed t3-chan binaries$([[ $DO_SYSTEMD -eq 1 ]] && echo ' and systemd services')."
     info "Config ($CONFIG_DIR) and data ($DATA_DIR) were preserved. Delete manually if desired."
     exit 0
 }

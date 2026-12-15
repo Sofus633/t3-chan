@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""CLI entrypoint for t3-chan Skydive-style ultra-low-latency desktop control."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+
+# Allow running directly from repo checkout (bin/t3-chan-control) or installed prefix
+SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+REPO_ROOT = os.path.dirname(SCRIPT_DIR)
+DATA_DIR = os.environ.get(
+    "T3_CHAN_DATA_DIR",
+    os.path.join(os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share")), "t3-chan"),
+)
+for candidate in (REPO_ROOT, DATA_DIR):
+    if os.path.isdir(os.path.join(candidate, "control")) and candidate not in sys.path:
+        sys.path.insert(0, candidate)
+
+from control import __version__  # noqa: E402
+from control.daemon import ControlClient, ControlDaemon, DEFAULT_SOCK  # noqa: E402
+from control.input_engine import InputEngine  # noqa: E402
+from control.skydive_loop import resolve_backend, run_skydive_loop  # noqa: E402
+from control.vision import capture_frame  # noqa: E402
+
+
+def _send_batch(actions: list[dict], sock: str, dry_run: bool) -> dict:
+    if not dry_run:
+        client = ControlClient(sock_path=sock)
+        if client.is_running():
+            return client.call({"op": "batch", "actions": actions})
+    eng = InputEngine(dry_run=dry_run)
+    try:
+        res = eng.execute_batch(actions)
+        return {"ok": True, "results": res, "direct": True}
+    finally:
+        eng.close()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="t3-chan-control",
+        description="Skydive-style ultra-low-latency mouse, keyboard, and vision control for t3-chan",
+    )
+    parser.add_argument("--version", action="version", version=f"t3-chan-control {__version__}")
+    parser.add_argument("--sock", default=DEFAULT_SOCK, help="Control daemon Unix socket path")
+    parser.add_argument("--dry-run", action="store_true", help="Simulate input without writing to /dev/uinput")
+
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_daemon = sub.add_parser("daemon", help="Run persistent hot /dev/uinput + takeover daemon")
+    p_daemon.add_argument("--no-takeover", action="store_true", help="Disable physical human-takeover listener")
+    p_daemon.add_argument("--max-aps", type=float, default=120.0, help="Max actions per second")
+
+    sub.add_parser("status", help="Show daemon status, multi-monitor geometry, and focused window")
+    sub.add_parser("stop", help="Immediately abort active desktop control and release all keys/buttons")
+
+    p_move = sub.add_parser("move", help="Move cursor to (x, y)")
+    p_move.add_argument("x", type=float)
+    p_move.add_argument("y", type=float)
+    p_move.add_argument("--space", default="focused", choices=["focused", "norm1000", "norm1", "global"])
+    p_move.add_argument("--smooth", action="store_true")
+    p_move.add_argument("--duration-ms", type=float, default=60.0)
+
+    p_click = sub.add_parser("click", help="Click at current position or (x, y)")
+    p_click.add_argument("x", type=float, nargs="?")
+    p_click.add_argument("y", type=float, nargs="?")
+    p_click.add_argument("--button", default="left", choices=["left", "right", "middle"])
+    p_click.add_argument("--count", type=int, default=1)
+    p_click.add_argument("--space", default="focused", choices=["focused", "norm1000", "norm1", "global"])
+    p_click.add_argument("--smooth", action="store_true")
+
+    p_drag = sub.add_parser("drag", help="Drag from (x1, y1) to (x2, y2)")
+    p_drag.add_argument("x1", type=float)
+    p_drag.add_argument("y1", type=float)
+    p_drag.add_argument("x2", type=float)
+    p_drag.add_argument("y2", type=float)
+    p_drag.add_argument("--button", default="left", choices=["left", "right", "middle"])
+    p_drag.add_argument("--space", default="focused", choices=["focused", "norm1000", "norm1", "global"])
+    p_drag.add_argument("--duration-ms", type=float, default=120.0)
+
+    p_scroll = sub.add_parser("scroll", help="Scroll vertically/horizontally")
+    p_scroll.add_argument("dy", type=int)
+    p_scroll.add_argument("--dx", type=int, default=0)
+    p_scroll.add_argument("--x", type=float, default=None)
+    p_scroll.add_argument("--y", type=float, default=None)
+    p_scroll.add_argument("--space", default="focused", choices=["focused", "norm1000", "norm1", "global"])
+
+    p_type = sub.add_parser("type", help="Type text")
+    p_type.add_argument("text", nargs="+")
+
+    p_key = sub.add_parser("key", help="Press a key combo (e.g. ctrl+c, alt+tab, enter)")
+    p_key.add_argument("combo")
+
+    p_shot = sub.add_parser("screenshot", help="Capture focused monitor JPEG and report latency")
+    p_shot.add_argument("--out", default="", help="Optional output JPEG file path")
+    p_shot.add_argument("--max-width", type=int, default=1280)
+    p_shot.add_argument("--grid", action="store_true", help="Overlay 0..1000 coordinate grid")
+
+    p_run = sub.add_parser("run", help="Run Skydive autonomous Observe->Plan->Act loop for a goal")
+    p_run.add_argument("goal", nargs="+")
+    p_run.add_argument("--backend", default="auto", choices=["auto", "openai", "gemini", "t3", "mock"])
+    p_run.add_argument("--max-steps", type=int, default=15)
+    p_run.add_argument("--no-grid", action="store_true")
+
+    p_bench = sub.add_parser("benchmark", help="Measure sub-millisecond mouse dispatch latency")
+    p_bench.add_argument("--iterations", type=int, default=50)
+
+    args = parser.parse_args()
+
+    if args.cmd == "daemon":
+        daemon = ControlDaemon(
+            sock_path=args.sock,
+            dry_run=args.dry_run,
+            enable_takeover=not args.no_takeover,
+            max_actions_per_sec=args.max_aps,
+        )
+        daemon.serve_forever()
+        return 0
+
+    if args.cmd == "status":
+        client = ControlClient(sock_path=args.sock)
+        if client.is_running():
+            print(json.dumps(client.call({"op": "status"}), indent=2))
+            return 0
+        from control.display import detect_geometry, get_focused_window_info
+        print(json.dumps({
+            "ok": True,
+            "daemon": "stopped",
+            "geometry": detect_geometry().to_dict(),
+            "focused_window": get_focused_window_info(),
+        }, indent=2))
+        return 0
+
+    if args.cmd == "stop":
+        client = ControlClient(sock_path=args.sock)
+        if client.is_running():
+            print(json.dumps(client.call({"op": "stop"})))
+            return 0
+        print(json.dumps({"ok": True, "daemon": "not_running"}))
+        return 0
+
+    if args.cmd == "move":
+        resp = _send_batch([{
+            "op": "move", "x": args.x, "y": args.y,
+            "coord_space": args.space, "smooth": args.smooth, "duration_ms": args.duration_ms,
+        }], args.sock, args.dry_run)
+        print(json.dumps(resp))
+        return 0 if resp.get("ok") else 1
+
+    if args.cmd == "click":
+        act: dict = {"op": "click", "button": args.button, "count": args.count, "coord_space": args.space, "smooth": args.smooth}
+        if args.x is not None and args.y is not None:
+            act["x"], act["y"] = args.x, args.y
+        resp = _send_batch([act], args.sock, args.dry_run)
+        print(json.dumps(resp))
+        return 0 if resp.get("ok") else 1
+
+    if args.cmd == "drag":
+        resp = _send_batch([{
+            "op": "drag", "x1": args.x1, "y1": args.y1, "x2": args.x2, "y2": args.y2,
+            "button": args.button, "coord_space": args.space, "duration_ms": args.duration_ms,
+        }], args.sock, args.dry_run)
+        print(json.dumps(resp))
+        return 0 if resp.get("ok") else 1
+
+    if args.cmd == "scroll":
+        act = {"op": "scroll", "dy": args.dy, "dx": args.dx, "coord_space": args.space}
+        if args.x is not None and args.y is not None:
+            act["x"], act["y"] = args.x, args.y
+        resp = _send_batch([act], args.sock, args.dry_run)
+        print(json.dumps(resp))
+        return 0 if resp.get("ok") else 1
+
+    if args.cmd == "type":
+        resp = _send_batch([{"op": "type", "text": " ".join(args.text)}], args.sock, args.dry_run)
+        print(json.dumps(resp))
+        return 0 if resp.get("ok") else 1
+
+    if args.cmd == "key":
+        resp = _send_batch([{"op": "key", "combo": args.combo}], args.sock, args.dry_run)
+        print(json.dumps(resp))
+        return 0 if resp.get("ok") else 1
+
+    if args.cmd == "screenshot":
+        frame = capture_frame(max_width=args.max_width, draw_grid=args.grid, save_path=args.out or None)
+        print(json.dumps({
+            "ok": True,
+            "width": frame.width,
+            "height": frame.height,
+            "orig_width": frame.orig_width,
+            "orig_height": frame.orig_height,
+            "bytes": len(frame.jpeg_bytes),
+            "dhash": f"{frame.dhash:016x}",
+            "capture_ms": frame.capture_ms,
+            "backend": frame.backend,
+            "saved": args.out or None,
+        }, indent=2))
+        return 0
+
+    if args.cmd == "run":
+        goal_str = " ".join(args.goal).strip()
+        backend = resolve_backend(args.backend)
+        res = run_skydive_loop(
+            goal=goal_str,
+            backend=backend,
+            max_steps=args.max_steps,
+            dry_run=args.dry_run,
+            draw_grid=not args.no_grid,
+            sock_path=args.sock,
+            skip_capture=(args.backend == "mock"),
+        )
+        print(json.dumps(res.to_dict(), indent=2))
+        return 0 if res.ok else 1
+
+    if args.cmd == "benchmark":
+        if not args.dry_run:
+            client = ControlClient(sock_path=args.sock)
+            if client.is_running():
+                print(json.dumps(client.call({"op": "benchmark", "iterations": args.iterations}), indent=2))
+                return 0
+        daemon = ControlDaemon(sock_path=args.sock, dry_run=args.dry_run, enable_takeover=False)
+        try:
+            print(json.dumps(daemon.handle_request({"op": "benchmark", "iterations": args.iterations}), indent=2))
+        finally:
+            daemon.engine.close()
+        return 0
+
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
