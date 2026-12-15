@@ -125,7 +125,7 @@ class InputEngine:
         self,
         geometry: DesktopGeometry | None = None,
         dry_run: bool = False,
-        max_actions_per_sec: float = 120.0,
+        max_actions_per_sec: float = 300.0,
     ):
         self.geometry = geometry or detect_geometry()
         self.dry_run = dry_run
@@ -277,9 +277,9 @@ class InputEngine:
         abort_event: threading.Event | None = None,
     ) -> None:
         if x is not None and y is not None:
-            self.move(x, y, coord_space=coord_space, smooth=smooth, duration_ms=45.0 if smooth else 0.0, abort_event=abort_event)
+            self.move(x, y, coord_space=coord_space, smooth=smooth, duration_ms=32.0 if smooth else 0.0, abort_event=abort_event)
             if not self.dry_run:
-                time.sleep(0.004)
+                time.sleep(0.002)
         code = self._button_code(button)
         clamped_count = max(1, min(10, int(count)))
         with self._lock:
@@ -291,12 +291,12 @@ class InputEngine:
                     self._pointer.write(ecodes.EV_KEY, code, 1)
                     self._pointer.syn()
                     self._held_buttons.add(code)
-                    time.sleep(0.008)
+                    time.sleep(0.004)
                     self._pointer.write(ecodes.EV_KEY, code, 0)
                     self._pointer.syn()
                     self._held_buttons.discard(code)
-                    if i + 1 < count:
-                        time.sleep(0.045)
+                    if i + 1 < clamped_count:
+                        time.sleep(0.035)
 
     def drag(
         self,
@@ -367,7 +367,7 @@ class InputEngine:
                     self._kbd.write(ecodes.EV_KEY, c, 1)
                     self._held_keys.add(c)
                 self._kbd.syn()
-                time.sleep(0.012)
+                time.sleep(0.005)
             finally:
                 for c in reversed(codes):
                     self._kbd.write(ecodes.EV_KEY, c, 0)
@@ -408,7 +408,7 @@ class InputEngine:
                     self._kbd.write(ecodes.EV_KEY, ecodes.KEY_LEFTSHIFT, 0)
                     self._held_keys.discard(ecodes.KEY_LEFTSHIFT)
                 self._kbd.syn()
-                time.sleep(0.002)
+                time.sleep(0.001)
 
     def execute_batch(
         self,

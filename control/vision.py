@@ -42,9 +42,9 @@ class Frame:
 
 
 def compute_dhash(img: "Image.Image", hash_size: int = 8) -> int:
-    """Compute a fast 64-bit difference hash for change detection (<2ms)."""
+    """Compute a fast 64-bit difference hash for change detection (<1ms)."""
     small = img.convert("L").resize((hash_size + 1, hash_size), Image.Resampling.BILINEAR)
-    pixels = list(small.getdata())
+    pixels = small.tobytes()
     bits = 0
     for row in range(hash_size):
         offset = row * (hash_size + 1)
@@ -57,9 +57,9 @@ def hamming_distance(a: int, b: int) -> int:
     return (a ^ b).bit_count()
 
 
-def draw_norm1000_grid(img: "Image.Image", step: int = 100) -> "Image.Image":
+def draw_norm1000_grid(img: "Image.Image", step: int = 100, in_place: bool = False) -> "Image.Image":
     """Draw a subtle 0..1000 normalized coordinate grid to boost VLM click precision."""
-    out = img.copy()
+    out = img if in_place else img.copy()
     draw = ImageDraw.Draw(out, "RGBA")
     w, h = out.size
     for v in range(step, 1000, step):
@@ -97,7 +97,7 @@ def _wait_for_nonempty(path: str, timeout: float = 1.5) -> bool:
                 return True
         except OSError:
             pass
-        time.sleep(0.01)
+        time.sleep(0.001)
     return False
 
 
@@ -171,9 +171,9 @@ def capture_frame(
                 img = img.resize((max_width, new_h), Image.Resampling.BILINEAR)
             dhash = compute_dhash(img)
             if draw_grid:
-                img = draw_norm1000_grid(img)
+                img = draw_norm1000_grid(img, in_place=True)
             buf = io.BytesIO()
-            img.save(buf, format="JPEG", quality=jpeg_quality, optimize=False)
+            img.save(buf, format="JPEG", quality=jpeg_quality, subsampling=2, optimize=False)
             jpeg_bytes = buf.getvalue()
             if save_path:
                 with open(save_path, "wb") as f:
