@@ -1,9 +1,9 @@
 # t3-chan
 
-**Local voice assistant for [T3 Code](https://t3.codes) on Linux** — push-to-talk, on-device STT/TTS, Wayland speech bubbles, optional Live2D avatar, and Pilot desktop control.
+**Local voice assistant for [T3 Code](https://t3.codes) on Linux**: push-to-talk, on-device STT/TTS, Wayland speech bubbles, optional Live2D avatar, and Pilot desktop control.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Linux-brightgreen.svg)](#quick-install)
+[![Platform](https://img.shields.io/badge/platform-Linux-brightgreen.svg)](#install)
 [![Version](https://img.shields.io/badge/version-2.0.0-informational.svg)](bin/t3-chan)
 [![Wayland](https://img.shields.io/badge/Wayland-wlr--layer--shell-purple.svg)](docs/COMPOSITORS.md)
 [![STT](https://img.shields.io/badge/STT-whisper.cpp-orange.svg)](#architecture)
@@ -11,27 +11,41 @@
 [![Issues](https://img.shields.io/github/issues/Sofus633/t3-chan)](https://github.com/Sofus633/t3-chan/issues)
 
 > [!NOTE]
-> This project has not been human-tested end-to-end yet. Early testers are welcome — [open an issue](https://github.com/Sofus633/t3-chan/issues) or PR if something breaks.
+> This project has not been human-tested end-to-end yet. Early testers are welcome: [open an issue](https://github.com/Sofus633/t3-chan/issues) or a PR if something breaks.
 
-Hold a mouse button (or key), speak in English or French, and `t3-chan` transcribes locally with **whisper.cpp**, routes into your active **T3 Code** thread (or a nested sub-agent / Pilot desktop control goal), then speaks the reply with **Kokoro-82M ONNX** — with word-synced Wayland captions and optional 30 fps Live2D lip-sync.
+Hold a mouse button (or key), speak in English or French, and `t3-chan` transcribes locally with **whisper.cpp**, sends the request to your active **T3 Code** thread (or a nested sub-agent / Pilot desktop control goal), then speaks the reply with **Kokoro-82M ONNX**, with word-synced Wayland captions and optional 30 fps Live2D lip-sync.
 
 <p align="center">
-  <img src="docs/screenshots/persona-hero.jpg" alt="t3-chan Live2D persona (Mao) with Wayland speech bubble" width="720" /><br/>
-  <em>Default Live2D persona (<strong>Mao</strong> via Waifuland) + speech bubble — real capture under Sway + <code>grim</code></em>
+  <img src="docs/screenshots/persona-hero.jpg" alt="Mao, the default Live2D persona, with the speech bubble" width="720" /><br/>
+  <em>Mao, the default Live2D persona</em>
 </p>
+
+<p align="center">
+  <img src="docs/media/persona-demo.gif" alt="Demo: Mao listening, then talking with lip-sync and animations while the speech bubble shows the reply" width="500" /><br/>
+  <em>Mao listening and answering, with lip-sync, animations and the speech bubble. <a href="docs/media/persona-demo.mp4">Watch the MP4 with sound</a></em>
+</p>
+
+- [Features](#features)
+- [Demo](#demo)
+- [Screenshots](#screenshots)
+- [Install](#install)
+- [Usage](#usage)
+- [Configuration](#configuration)
+- [Benchmarks](#benchmarks)
+- [License](#license)
 
 ---
 
 ## Features
 
-- **Push-to-talk daemon** (`t3-chan-ptt`) — Linux `evdev` capture with release debounce and interactive `t3-chan probe`
-- **Local STT** — whisper.cpp (`pw-record` → WAV → `whisper-cli`), language auto-detect (EN/FR and more)
-- **Local neural TTS** — Kokoro-82M ONNX presets (`anime`, `anime_kawaii`, `anime_bright`, `anime_soft`, `anime_fr`) plus blendable Kokoro voices
-- **Wayland speech bubble** — native C `wlr-layer-shell` overlay with listening / user / bot captions
-- **Optional Live2D avatar** — Waifuland Cubism overlay with auto-hide (0% idle GPU when hidden)
-- **T3 Code bridge** — send / queue / nested sub-agent / new session voice commands
-- **Pilot desktop control** — persistent `/dev/uinput` daemon, multi-monitor mapping, physical takeover + `ESC` panic, vision Observe→Plan→Act loop
-- **One-shot installer** — Arch, Debian/Ubuntu, Fedora, openSUSE, NixOS; compositor tips for Niri, Hyprland, Sway, KDE, GNOME, X11
+- **Push-to-talk daemon** (`t3-chan-ptt`): Linux `evdev` capture with release debounce and interactive `t3-chan probe`
+- **Local STT**: whisper.cpp (`pw-record` → WAV → `whisper-cli`), language auto-detect (EN/FR and more)
+- **Local neural TTS**: Kokoro-82M ONNX presets (`anime`, `anime_kawaii`, `anime_bright`, `anime_soft`, `anime_fr`) plus blendable Kokoro voices
+- **Wayland speech bubble**: native C `wlr-layer-shell` overlay with listening / user / bot captions
+- **Optional Live2D avatar**: Waifuland Cubism overlay with lip-sync and auto-hide (0% idle GPU when hidden)
+- **T3 Code bridge**: send / queue / nested sub-agent / new session voice commands
+- **Pilot desktop control**: persistent `/dev/uinput` daemon, multi-monitor mapping, physical takeover + `ESC` panic, vision Observe→Plan→Act loop
+- **One-shot installer**: Arch, Debian/Ubuntu, Fedora, openSUSE, NixOS; compositor tips for Niri, Hyprland, Sway, KDE, GNOME, X11
 
 ### Spoken voice prefixes
 
@@ -40,17 +54,35 @@ Hold a mouse button (or key), speak in English or French, and `t3-chan` transcri
 | `New session …` | `Nouvelle session …` | Fresh T3 conversation |
 | `Sub-agent …` | `Sous-agent …` | Nested sub-agent in the active chat |
 | `Queue …` | `En file …` | Queue onto the active thread |
-| `Pilot …` / `Desktop control …` | — | Autonomous desktop control loop |
+| `Pilot …` / `Desktop control …` | n/a | Autonomous desktop control loop |
 | `Stop control` / `Hands off` | `Arrête le contrôle` | Abort control & release keys |
+
+---
+
+## Demo
+
+The clip at the top shows Mao, the default Live2D persona, going through a voice turn: idle, listening, the user's question in the bubble, then the spoken reply with lip-sync, gestures and word-by-word captions. [MP4 with sound](docs/media/persona-demo.mp4).
+
+### Voice samples
+
+Kokoro-82M ONNX samples generated with `t3-chan-tts`. GitHub doesn't play audio inline in Markdown, so open the files to listen:
+
+| Voice preset | Text | File |
+|---|---|---|
+| `anime` | Hi! I'm t3-chan, your local voice assistant for T3 Code. | [anime_hello.ogg](docs/audio/anime_hello.ogg) |
+| `anime_kawaii` | Got it! Running that for you now. | [kawaii_ack.ogg](docs/audio/kawaii_ack.ogg) |
+| `anime_soft` | Done. The patch is ready to review. | [soft_done.ogg](docs/audio/soft_done.ogg) |
+| `anime_fr` | Bonjour ! Je suis prête à t'aider. | [fr_bonjour.ogg](docs/audio/fr_bonjour.ogg) |
+
+Audio players are also available on the [project website](https://sofus633.github.io/t3-chan/).
 
 ---
 
 ## Screenshots
 
-Real captures from a running install (Live2D + bubble under headless Sway + `grim`; CLI under Xterm).
-
 <p align="center">
-  <img src="docs/screenshots/persona-closeup.jpg" alt="t3-chan Live2D persona close-up" width="280" />
+  <img src="docs/screenshots/persona-closeup.jpg" alt="Mao, close-up" width="280" /><br/>
+  <em>Mao, close-up</em>
 </p>
 
 | Speech bubble | Listening | Pilot coordinate grid |
@@ -70,18 +102,18 @@ Real captures from a running install (Live2D + bubble under headless Sway + `gri
 
 <p align="center">
   <img src="docs/screenshots/voice-list.png" alt="t3-chan voice list" width="640" /><br/>
-  <em><code>t3-chan voice list</code> — anime presets + Kokoro voices</em>
+  <em><code>t3-chan voice list</code>: anime presets and Kokoro voices</em>
 </p>
 
 <p align="center">
   <img src="docs/screenshots/tts-say.png" alt="t3-chan say TTS" width="640" /><br/>
   <img src="docs/screenshots/tts-waveform.png" alt="Kokoro TTS waveform" width="640" /><br/>
-  <em>Local Kokoro-82M ONNX sample (<code>t3-chan say</code>)</em>
+  <em>Kokoro-82M ONNX speech output (<code>t3-chan say</code>)</em>
 </p>
 
 <p align="center">
   <img src="docs/screenshots/control.png" alt="Pilot control status and benchmark" width="560" /><br/>
-  <em>Pilot <code>status</code> + dry-run <code>benchmark</code> (sub-ms dispatch)</em>
+  <em>Pilot <code>status</code> and dry-run <code>benchmark</code></em>
 </p>
 
 <p align="center">
@@ -91,55 +123,7 @@ Real captures from a running install (Live2D + bubble under headless Sway + `gri
 
 ---
 
-## Audio examples
-
-Real Kokoro-82M ONNX clips from `t3-chan-tts` (project presets). GitHub won’t play `<audio>` in Markdown — download or open the files:
-
-| Voice preset | Spoken text | File |
-|---|---|---|
-| `anime` | Hi! I'm t3-chan — your local voice assistant for T3 Code. | [anime_hello.ogg](docs/audio/anime_hello.ogg) |
-| `anime_kawaii` | Got it! Running that for you now. | [kawaii_ack.ogg](docs/audio/kawaii_ack.ogg) |
-| `anime_soft` | Done. The patch is ready to review. | [soft_done.ogg](docs/audio/soft_done.ogg) |
-| `anime_fr` | Bonjour ! Je suis prête à t'aider. | [fr_bonjour.ogg](docs/audio/fr_bonjour.ogg) |
-
-Interactive players live on the [GitHub Pages landing](https://sofus633.github.io/t3-chan/) (`docs/index.html`).
-
----
-
-## Benchmarks
-
-Measured on our machine (not marketing numbers):
-
-| | |
-|---|---|
-| **Host** | Linux `6.12.115+` x86_64 |
-| **CPU** | Intel Xeon, 8 cores @ 2400 MHz |
-| **RAM** | 15 GiB |
-| **Date** | 2026-12-15 |
-
-| Metric | Result | How measured |
-|---|---|---|
-| Pilot mouse dispatch | mean **0.0019 ms**, median **0.0012 ms** (n=50) | `t3-chan-control --dry-run benchmark --iterations 50` |
-| Screenshot capture | **153–262 ms** | Pilot `screenshot` via `grim` on 1920×1200 Sway output |
-| `wl-copy` paste path | median **0.96 ms** (wait); detach spawn **0.22 ms** | `wl-copy` under Sway, 40 runs, ~70-char Unicode string |
-| STT (whisper.cpp `base`) | **913 ms** total (load 198 ms, encode 403 ms) on **4.29 s** audio | `whisper-cli -m ggml-base.bin -f` Kokoro sample WAV |
-| TTS synth (warm) | **0.709 s** for **3.71 s** audio → **RTF 0.191** | `kokoro-onnx` `create()` after warm-up (`af_jessica`, speed 1.1) |
-| TTS pipeline e2e | **2.64 s** for **4.29 s** audio → **RTF 0.616** | `t3-chan-tts --voice anime` (includes process/model load; playback stubbed) |
-| TTS time-to-first-audio | **≈0.71 s** after warm model | Full-sentence synth completes before `pw-play` (pipeline design) |
-
----
-
-## Install with an AI agent (fastest)
-
-Paste this into T3 Code, Claude Code, Codex, Cursor, etc.:
-
-> Clone `https://github.com/Sofus633/t3-chan` and follow `AGENT_INSTALL.md` to install and verify `t3-chan` on my Linux machine.
-
-`AGENT_INSTALL.md` has non-interactive steps for **Arch / CachyOS / Manjaro**, **Debian / Ubuntu**, **Fedora**, **openSUSE**, and **NixOS**, plus compositor setup for **Niri**, **Hyprland**, **Sway**, **KDE Wayland**, **GNOME**, and **X11**.
-
----
-
-## Quick install
+## Install
 
 ```bash
 git clone https://github.com/Sofus633/t3-chan.git
@@ -172,9 +156,17 @@ t3-chan status
 > ```
 > Then log out and back in.
 
+### Install with an AI agent
+
+Paste this into T3 Code, Claude Code, Codex, Cursor, etc.:
+
+> Clone `https://github.com/Sofus633/t3-chan` and follow `AGENT_INSTALL.md` to install and verify `t3-chan` on my Linux machine.
+
+`AGENT_INSTALL.md` has non-interactive steps for **Arch / CachyOS / Manjaro**, **Debian / Ubuntu**, **Fedora**, **openSUSE**, and **NixOS**, plus compositor setup for **Niri**, **Hyprland**, **Sway**, **KDE Wayland**, **GNOME**, and **X11**.
+
 ---
 
-## Everyday commands
+## Usage
 
 ```bash
 t3-chan status
@@ -189,19 +181,6 @@ t3-chan avatar show|hide|auto-hide|always-on|model <name>
 t3-chan control status|move|click|run|stop|benchmark|…
 t3-chan stop-tts
 ```
-
----
-
-## Architecture
-
-| Component | Location | Role |
-|---|---|---|
-| `t3-chan` | `bin/t3-chan` | Orchestrator: PipeWire capture, whisper STT, T3 CLI bridge, acks, avatar/bubble IPC |
-| `t3-chan-ptt` | `bin/t3-chan-ptt` | `evdev` push-to-talk daemon + `--probe` |
-| `t3-chan-tts` | `bin/t3-chan-tts` | Kokoro-82M ONNX TTS, `pw-play`, lip-sync, word-synced captions |
-| `t3-chan-bubble` | `bubble/t3-chan-bubble.c` | Wayland layer-shell speech bubble (Cairo/Pango) |
-| `t3-chan-control` | `bin/t3-chan-control` + `control/` | Pilot `/dev/uinput` daemon, capture, vision loop |
-| Waifuland | `~/.local/share/t3-chan/waifuland` | Optional Live2D Cubism overlay (downloaded at install) |
 
 ### Pilot desktop control
 
@@ -223,8 +202,6 @@ Vision backends for `control run`: `openai` (or any OpenAI-compatible URL via `T
 
 Settings live in `${XDG_CONFIG_HOME:-$HOME/.config}/t3-chan/config` (from [config/config.example](config/config.example)).
 
-Highlights:
-
 | Key | Purpose |
 |---|---|
 | `PTT_KEYCODE` / `PTT_DEVICE` | Push-to-talk binding (`t3-chan probe` writes these) |
@@ -238,19 +215,53 @@ Compositor keybind tips (swallow mouse thumb buttons): [docs/COMPOSITORS.md](doc
 
 ---
 
-## Tech stack
+## Architecture
 
-- **Shell** — main CLI orchestrator
-- **Python 3** — PTT (`evdev`), TTS (`kokoro-onnx`), Pilot control
-- **C** — Wayland speech bubble (`wayland-client`, `wlr-layer-shell`, Cairo, Pango)
-- **Audio** — PipeWire (`pw-record` / `pw-play`), FFmpeg
-- **Models** (downloaded at install) — whisper.cpp GGML, Kokoro-82M ONNX, optional Live2D Cubism SDK via Waifuland
-- **systemd** — optional user units for PTT, bubble, control, Waifuland
+| Component | Location | Role |
+|---|---|---|
+| `t3-chan` | `bin/t3-chan` | Orchestrator: PipeWire capture, whisper STT, T3 CLI bridge, acks, avatar/bubble IPC |
+| `t3-chan-ptt` | `bin/t3-chan-ptt` | `evdev` push-to-talk daemon + `--probe` |
+| `t3-chan-tts` | `bin/t3-chan-tts` | Kokoro-82M ONNX TTS, `pw-play`, lip-sync, word-synced captions |
+| `t3-chan-bubble` | `bubble/t3-chan-bubble.c` | Wayland layer-shell speech bubble (Cairo/Pango) |
+| `t3-chan-control` | `bin/t3-chan-control` + `control/` | Pilot `/dev/uinput` daemon, capture, vision loop |
+| Waifuland | `~/.local/share/t3-chan/waifuland` | Optional Live2D Cubism overlay (downloaded at install) |
+
+### Tech stack
+
+- **Shell**: main CLI orchestrator
+- **Python 3**: PTT (`evdev`), TTS (`kokoro-onnx`), Pilot control
+- **C**: Wayland speech bubble (`wayland-client`, `wlr-layer-shell`, Cairo, Pango)
+- **Audio**: PipeWire (`pw-record` / `pw-play`), FFmpeg
+- **Models** (downloaded at install): whisper.cpp GGML, Kokoro-82M ONNX, optional Live2D Cubism SDK via Waifuland
+- **systemd**: optional user units for PTT, bubble, control, Waifuland
+
+---
+
+## Benchmarks
+
+Benchmarks on our test machine:
+
+| | |
+|---|---|
+| **Host** | Linux `6.12.115+` x86_64 |
+| **CPU** | Intel Xeon, 8 cores @ 2400 MHz |
+| **RAM** | 15 GiB |
+| **Date** | 2026-12-15 |
+
+| Metric | Result | How measured |
+|---|---|---|
+| Pilot mouse dispatch | mean **0.0019 ms**, median **0.0012 ms** (n=50) | `t3-chan-control --dry-run benchmark --iterations 50` |
+| Screenshot capture | **153–262 ms** | Pilot `screenshot` via `grim` on 1920×1200 Sway output |
+| `wl-copy` paste path | median **0.96 ms** (wait); detach spawn **0.22 ms** | `wl-copy` under Sway, 40 runs, ~70-char Unicode string |
+| STT (whisper.cpp `base`) | **913 ms** total (load 198 ms, encode 403 ms) on **4.29 s** audio | `whisper-cli -m ggml-base.bin -f` Kokoro sample WAV |
+| TTS synth (warm) | **0.709 s** for **3.71 s** audio → **RTF 0.191** | `kokoro-onnx` `create()` after warm-up (`af_jessica`, speed 1.1) |
+| TTS pipeline e2e | **2.64 s** for **4.29 s** audio → **RTF 0.616** | `t3-chan-tts --voice anime` (includes process/model load) |
+| TTS time-to-first-audio | **≈0.71 s** after warm model | Full-sentence synth completes before `pw-play` (pipeline design) |
 
 ---
 
 ## License
 
-`t3-chan` is **MIT** — see [LICENSE](LICENSE).
+`t3-chan` is **MIT**, see [LICENSE](LICENSE).
 
-Third-party models and binaries (`whisper.cpp`, Kokoro-82M / `kokoro-onnx`, Waifuland, Live2D Cubism SDK Core & sample models) are **not** vendored here; they are fetched at install time under their own licenses. Pass `--accept-live2d-eula` only after reviewing Live2D’s terms, or use `--no-avatar`.
+Third-party models and binaries (`whisper.cpp`, Kokoro-82M / `kokoro-onnx`, Waifuland, Live2D Cubism SDK Core & sample models) are **not** vendored here; they are fetched at install time under their own licenses. Pass `--accept-live2d-eula` only after reviewing Live2D's terms, or use `--no-avatar`.

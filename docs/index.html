@@ -127,6 +127,16 @@
       animation: rise 0.8s ease both;
     }
     .hero-shot img { display: block; width: 100%; height: auto; }
+    .demo-video {
+      display: block;
+      width: min(500px, 100%);
+      height: auto;
+      margin: 0 auto;
+      border: 1px solid var(--line);
+      border-radius: 0.85rem;
+      background: #1e1e2e;
+    }
+    .demo-caption { text-align: center; color: var(--muted); font-size: 0.82rem; margin: 0.75rem 0 0; }
 
     @keyframes rise {
       from { opacity: 0; transform: translateY(12px); }
@@ -312,6 +322,7 @@
       <a class="brand" href="./">t3<span>-chan</span></a>
       <nav>
         <a href="#features">Features</a>
+        <a href="#demo">Demo</a>
         <a href="#shots">Screenshots</a>
         <a href="#audio">Audio</a>
         <a href="#bench">Benchmarks</a>
@@ -328,7 +339,7 @@
       </p>
       <div class="cta">
         <a class="btn btn-primary" href="https://github.com/Sofus633/t3-chan">View on GitHub</a>
-        <a class="btn btn-ghost" href="#audio">Hear the voices</a>
+        <a class="btn btn-ghost" href="#demo">Watch the demo</a>
       </div>
       <figure class="hero-shot">
         <img src="screenshots/persona-hero.jpg" alt="t3-chan Live2D persona Mao with Wayland speech bubble" width="1440" height="900" />
@@ -366,13 +377,23 @@
       </div>
     </section>
 
+    <section id="demo">
+      <h2>Demo</h2>
+      <p class="lead">Mao listening to a question, then answering with lip-sync, animations and word-by-word captions in the speech bubble.</p>
+      <video class="demo-video" controls muted loop playsinline preload="metadata" poster="media/persona-demo-poster.jpg" width="720" height="754">
+        <source src="media/persona-demo.mp4" type="video/mp4" />
+        Your browser does not support the video tag. <a href="media/persona-demo.mp4">Download the demo</a>.
+      </video>
+      <p class="demo-caption">Mao, the default Live2D persona. Unmute for sound.</p>
+    </section>
+
     <section id="shots">
-      <h2>Real screenshots</h2>
-      <p class="lead">Captured from a live install — Live2D persona, speech bubble, CLI, and Pilot grid. No mockups or AI art.</p>
+      <h2>Screenshots</h2>
+      <p class="lead">The Live2D persona, speech bubble, command-line tools and Pilot control.</p>
       <div class="gallery">
         <figure class="wide">
           <img src="screenshots/persona-closeup.jpg" alt="t3-chan Live2D persona close-up" width="560" height="800" />
-          <figcaption>Default Live2D persona (Mao via Waifuland) — Sway + <code>grim</code></figcaption>
+          <figcaption>Mao, the default Live2D persona (via Waifuland)</figcaption>
         </figure>
         <figure class="third">
           <img src="screenshots/speech-bubble.png" alt="Conversation speech bubbles" width="565" height="276" />
@@ -404,7 +425,7 @@
         </figure>
         <figure class="wide">
           <img src="screenshots/tts-waveform.png" alt="Kokoro TTS waveform" width="1400" height="320" />
-          <figcaption>Real Kokoro-82M ONNX waveform from <code>t3-chan say</code></figcaption>
+          <figcaption>Kokoro-82M ONNX speech waveform (<code>t3-chan say</code>)</figcaption>
         </figure>
         <figure class="wide">
           <img src="screenshots/install.png" alt="Installer dry-run" width="904" height="802" />
@@ -415,7 +436,7 @@
 
     <section id="audio">
       <h2>Audio examples</h2>
-      <p class="lead">Real replies from the project’s Kokoro-82M ONNX pipeline (<code>t3-chan-tts</code>) using anime presets.</p>
+      <p class="lead">Sample replies from the Kokoro-82M ONNX voices (<code>t3-chan-tts</code>), using the anime presets.</p>
       <div class="audio-grid">
         <article class="audio-card">
           <div class="meta"><span class="voice">anime</span><span>EN</span></div>
@@ -442,7 +463,7 @@
 
     <section id="bench">
       <h2>Benchmarks</h2>
-      <p class="lead">Numbers we actually measured — not vendor claims.</p>
+      <p class="lead">Benchmarks on our test machine:</p>
       <p class="bench-meta">
         Host: Linux 6.12.115+ x86_64 · Intel Xeon, 8 cores @ 2400 MHz · 15 GiB RAM · 2026-12-15
       </p>
