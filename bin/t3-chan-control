@@ -14,7 +14,7 @@ DATA_DIR = os.environ.get(
     "T3_CHAN_DATA_DIR",
     os.path.join(os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share")), "t3-chan"),
 )
-for candidate in (REPO_ROOT, DATA_DIR):
+for candidate in (DATA_DIR, REPO_ROOT):
     if os.path.isdir(os.path.join(candidate, "control")) and candidate not in sys.path:
         sys.path.insert(0, candidate)
 
