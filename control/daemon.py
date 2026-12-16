@@ -18,6 +18,7 @@ from . import __version__
 from .display import get_focused_window_info
 from .input_engine import AbortedByUser, InputEngine
 from .takeover import TakeoverMonitor
+from .talk_models import list_talk_models, set_talk_model
 from .vision import DEFAULT_JPEG_QUALITY, DEFAULT_MAX_WIDTH, capture_frame
 
 DEFAULT_SOCK = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "t3-chan-control.sock")
@@ -27,16 +28,24 @@ BUBBLE_SOCK = os.environ.get(
 )
 
 
-def _notify_bubble(text: str) -> None:
+def _bubble_send(line: str) -> None:
     if not os.path.exists(BUBBLE_SOCK):
         return
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(0.15)
             s.connect(BUBBLE_SOCK)
-            s.sendall((f"BOT {text}\n").encode("utf-8", errors="replace"))
+            s.sendall((line.rstrip("\n") + "\n").encode("utf-8", errors="replace"))
     except OSError:
         pass
+
+
+def _notify_bubble(text: str) -> None:
+    _bubble_send(f"BOT {text}")
+
+
+def _hide_bubble() -> None:
+    _bubble_send("HIDE")
 
 
 class ControlDaemon:
@@ -157,23 +166,77 @@ class ControlDaemon:
 
         if op in ("draw", "draw_scheme"):
             try:
+                overlay = self.engine.draw_overlay
+                act = str(req.get("action") or "add").lower().strip()
+                from_overlay = bool(req.get("from_overlay"))
+                if act == "clear":
+                    res = overlay.clear(from_overlay=from_overlay)
+                    if from_overlay:
+                        _hide_bubble()
+                    return res
+                if act == "undo":
+                    return overlay.undo()
+                if act == "redo":
+                    return overlay.redo()
+                if act == "hide":
+                    return overlay.hide(from_overlay=from_overlay)
+                if act == "show":
+                    return overlay.show(from_overlay=from_overlay)
+                if act == "pause_ttl":
+                    return overlay.pause_ttl()
+                if act == "remove":
+                    element_id = req.get("element_id")
+                    if element_id is None:
+                        return {"ok": False, "error": "'element_id' is required for action 'remove'"}
+                    return overlay.remove(str(element_id), save_path=req.get("save_path"))
+                if act == "remove_group":
+                    group = req.get("group")
+                    if group is None:
+                        return {"ok": False, "error": "'group' is required for action 'remove_group'"}
+                    return overlay.remove_group(group, save_path=req.get("save_path"))
+
                 elements = req.get("elements")
                 if elements is None and "type" in req:
                     elements = [{
                         k: v for k, v in req.items()
-                        if k not in ("op", "action", "clear", "style", "panel", "ttl_ms", "element_id", "save_path")
+                        if k not in (
+                            "op", "action", "clear", "style", "panel", "ttl_ms",
+                            "element_id", "group", "save_path", "mode", "explain_mode",
+                            "skin", "animate", "duration_ms", "blocking", "persona_name", "avatar_model",
+                        )
                     }]
-                return self.engine.draw_scheme(
+                return overlay.draw_scheme(
                     elements=elements,
-                    action=str(req.get("action", "add")),
                     clear=bool(req.get("clear", False)),
                     style=req.get("style"),
                     panel=req.get("panel"),
                     coord_space=str(req.get("coord_space", "norm1000")),
                     ttl_ms=float(req["ttl_ms"]) if req.get("ttl_ms") is not None else None,
-                    element_id=req.get("element_id"),
                     save_path=req.get("save_path"),
+                    mode=str(req.get("mode") or "normal"),
+                    explain_mode=bool(req.get("explain_mode", False)),
+                    skin=req.get("skin"),
+                    animate=bool(req.get("animate", False)),
+                    duration_ms=float(req["duration_ms"]) if req.get("duration_ms") is not None else None,
+                    blocking=bool(req.get("blocking", True)),
+                    persona_name=req.get("persona_name"),
+                    avatar_model=req.get("avatar_model"),
                 )
+            except Exception as e:
+                return {"ok": False, "error": str(e)}
+
+        if op in ("list_models", "models"):
+            try:
+                return list_talk_models()
+            except Exception as e:
+                return {"ok": False, "error": str(e)}
+
+        if op == "set_model":
+            try:
+                res = set_talk_model(req.get("provider"), req.get("model"))
+                if res.get("ok"):
+                    _notify_bubble(f"Talk model: {res.get('label') or res.get('model') or 'project default'}")
+                return res
             except Exception as e:
                 return {"ok": False, "error": str(e)}
 

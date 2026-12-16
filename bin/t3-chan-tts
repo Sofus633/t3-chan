@@ -29,6 +29,13 @@ XDG_RUNTIME = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
 DATA_DIR = os.environ.get("T3_CHAN_DATA_DIR", os.path.join(XDG_DATA, "t3-chan"))
 VENV_PYTHON = os.path.join(DATA_DIR, "venv", "bin", "python")
 
+# Allow importing `control` from either installed DATA_DIR or repo checkout
+_SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+_REPO_ROOT = os.path.dirname(_SCRIPT_DIR)
+for _cand in (DATA_DIR, _REPO_ROOT):
+    if os.path.isdir(os.path.join(_cand, "control")) and _cand not in sys.path:
+        sys.path.insert(0, _cand)
+
 # Auto-reexec into t3-chan's isolated venv if invoked with system python3
 if os.environ.get("T3_CHAN_VENV_ACTIVE") != "1" and os.path.exists(VENV_PYTHON):
     try:
@@ -443,6 +450,314 @@ def split_sentences(text: str) -> list[str]:
     return chunks
 
 
+def _play_wav_chunk(
+    wav_path: str,
+    envelope: list[float],
+    chunk_text: str,
+    word_sched: list[tuple[float, str]],
+    *,
+    waifu: WaifulandClient,
+    avatar_enabled: bool,
+    bubble_enabled: bool,
+) -> None:
+    """Play one synthesized WAV via pw-play with 30fps lip-sync and word-synced bubble."""
+    global current_player
+    next_word_idx = 0
+    if bubble_enabled:
+        if word_sched:
+            bubble_send(f"BOT {word_sched[0][1]}", bubble_enabled)
+            next_word_idx = 1
+        else:
+            bubble_send(f"BOT {chunk_text}", bubble_enabled)
+    current_player = subprocess.Popen(
+        ["pw-play", wav_path],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if (envelope and avatar_enabled) or (word_sched and bubble_enabled):
+        start_t = time.monotonic()
+        frame_dt = 1.0 / LIPSYNC_FPS
+        n_env = len(envelope)
+        n_words = len(word_sched)
+        while current_player.poll() is None and not stop_event.is_set():
+            elapsed = time.monotonic() - start_t
+            idx = int(elapsed * LIPSYNC_FPS)
+            if envelope and avatar_enabled:
+                val = envelope[idx] if idx < n_env else 0.0
+                waifu.set_mouth(val)
+            if bubble_enabled and next_word_idx < n_words:
+                latest = None
+                while next_word_idx < n_words and elapsed >= word_sched[next_word_idx][0]:
+                    latest = word_sched[next_word_idx][1]
+                    next_word_idx += 1
+                if latest is not None:
+                    bubble_send(f"BOT {latest}", bubble_enabled)
+            next_t = start_t + (idx + 1) * frame_dt
+            sleep_for = next_t - time.monotonic()
+            if sleep_for > 0:
+                time.sleep(min(sleep_for, 0.04))
+    current_player.wait()
+    if bubble_enabled and word_sched and next_word_idx < len(word_sched) and not stop_event.is_set():
+        bubble_send(f"BOT {chunk_text}", bubble_enabled)
+    if avatar_enabled:
+        waifu.set_mouth(0.0, duration=0.15)
+
+
+def _claim_tts_pid_and_signals() -> None:
+    os.makedirs(RUN_DIR, exist_ok=True)
+    try:
+        with open(PID_FILE) as f:
+            old_pid = int(f.read().strip())
+        if old_pid != os.getpid():
+            os.kill(old_pid, signal.SIGTERM)
+    except (OSError, ValueError):
+        pass
+
+    with open(PID_FILE, "w") as f:
+        f.write(str(os.getpid()))
+
+    signal.signal(signal.SIGTERM, handle_signal)
+    signal.signal(signal.SIGINT, handle_signal)
+
+
+def _release_tts_pid() -> None:
+    try:
+        with open(PID_FILE) as f:
+            if f.read().strip() == str(os.getpid()):
+                os.unlink(PID_FILE)
+    except OSError:
+        pass
+
+
+def run_tts_sequence(
+    seq_source: str,
+    args: argparse.Namespace,
+    *,
+    avatar_enabled: bool,
+    avatar_auto_hide: bool,
+    avatar_hide_delay: float,
+    bubble_enabled: bool,
+    persona_name: str,
+) -> int:
+    """Execute a synchronized Explanation Mode sequence (Kokoro loaded once + floating shapes)."""
+    from control.daemon import DEFAULT_SOCK
+    from control.explain import ExplainOverlaySession, normalize_sequence
+
+    if seq_source == "-":
+        raw_json = sys.stdin.read()
+    else:
+        with open(seq_source, "r", encoding="utf-8") as f:
+            raw_json = f.read()
+
+    seq = normalize_sequence(raw_json)
+    steps = seq["steps"]
+    if not steps:
+        return 0
+
+    _claim_tts_pid_and_signals()
+
+    step_chunks: list[list[str]] = []
+    all_spoken_parts: list[str] = []
+    for step in steps:
+        raw_say = step.get("say") or ""
+        spoken = raw_say if args.raw else clean_for_speech(raw_say, args.max_chars)
+        chunks = split_sentences(spoken) if spoken else []
+        step_chunks.append(chunks)
+        if spoken:
+            all_spoken_parts.append(spoken)
+
+    has_speech = bool(all_spoken_parts)
+    combined_spoken = " ".join(all_spoken_parts)
+    lang = detect_lang(combined_spoken, args.lang.lower()) if has_speech else "en-us"
+    voice_spec = args.voice.strip() or (args.voice_fr if lang == "fr-fr" else args.voice_en)
+
+    waifu = WaifulandClient(avatar_enabled)
+    # Detect active Waifuland avatar model so skin="auto" adapts to persona (e.g. Mao -> witch)
+    avatar_model = None
+    if avatar_enabled:
+        st = waifu.send({"command": "get_status"})
+        if isinstance(st, dict) and st.get("ok") and st.get("model"):
+            avatar_model = str(st.get("model"))
+    session = ExplainOverlaySession(
+        sock_path=args.control_sock or DEFAULT_SOCK,
+        style=seq["style"],
+        skin=seq.get("skin", "auto"),
+        animate=seq.get("animate", True),
+        coord_space=seq["coord_space"],
+        save_frames_dir=args.frames_dir or None,
+        persona_name=persona_name,
+        avatar_model=avatar_model,
+    )
+
+    step_q: queue.Queue = queue.Queue(maxsize=3)
+    producer_thread: threading.Thread | None = None
+
+    def _put_item(item) -> bool:
+        while not stop_event.is_set():
+            try:
+                step_q.put(item, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def producer() -> None:
+        try:
+            in_ort_init.set()
+            kokoro = Kokoro(MODEL_PATH, VOICES_PATH)
+            in_ort_init.clear()
+            try:
+                voice_vec = resolve_voice(kokoro, voice_spec)
+            except ValueError as e:
+                print(f"[t3-chan-tts] {e}; falling back to af_heart", file=sys.stderr)
+                voice_vec = "af_heart"
+
+            for step_idx, chunks in enumerate(step_chunks):
+                if stop_event.is_set():
+                    break
+                if not chunks:
+                    if not _put_item(("step_silent", step_idx)):
+                        break
+                else:
+                    for c_idx, chunk in enumerate(chunks):
+                        if stop_event.is_set():
+                            break
+                        samples, sr = kokoro.create(chunk, voice=voice_vec, speed=args.speed, lang=lang)
+                        if stop_event.is_set():
+                            break
+                        chunk_ms = int(round((len(samples) / float(max(1, sr))) * 1000.0))
+                        envelope = compute_mouth_envelope(samples, sr) if avatar_enabled else []
+                        word_sched = compute_word_schedule(chunk, samples, sr) if bubble_enabled else []
+                        tmp = tempfile.NamedTemporaryFile(prefix="t3tts-", suffix=".wav", dir=RUN_DIR, delete=False)
+                        tmp.close()
+                        sf.write(tmp.name, samples, sr)
+                        if not _put_item(("step_chunk", step_idx, c_idx == 0, tmp.name, envelope, chunk, word_sched, chunk_ms)):
+                            try:
+                                os.unlink(tmp.name)
+                            except OSError:
+                                pass
+                            break
+                if stop_event.is_set():
+                    break
+                if not _put_item(("step_end", step_idx)):
+                    break
+        except Exception as e:
+            print(f"[t3-chan-tts] sequence synthesis error: {e}", file=sys.stderr)
+        finally:
+            in_ort_init.clear()
+            while True:
+                try:
+                    step_q.put(None, timeout=0.1)
+                    break
+                except queue.Full:
+                    if stop_event.is_set():
+                        break
+
+    global current_player
+    shown = False
+    try:
+        session.start(clear_on_start=seq["clear_on_start"])
+        if has_speech:
+            producer_thread = threading.Thread(target=producer, daemon=True)
+            producer_thread.start()
+
+            while not stop_event.is_set():
+                try:
+                    item = step_q.get(timeout=0.2)
+                except queue.Empty:
+                    if producer_thread and not producer_thread.is_alive():
+                        break
+                    continue
+                if item is None:
+                    break
+
+                tag = item[0]
+                if tag == "step_silent":
+                    step_idx = item[1]
+                    if not stop_event.is_set():
+                        session.apply_step(steps[step_idx], step_index=step_idx + 1, blocking=True)
+                elif tag == "step_chunk":
+                    _, step_idx, is_first, wav_path, envelope, chunk_text, word_sched, chunk_ms = item
+                    try:
+                        if not stop_event.is_set():
+                            if is_first:
+                                trace_ms = max(480, min(2600, int(chunk_ms * 0.78)))
+                                session.apply_step(
+                                    steps[step_idx],
+                                    step_index=step_idx + 1,
+                                    trace_ms=trace_ms,
+                                    blocking=False,
+                                )
+                            if not shown:
+                                waifu.ensure_visible()
+                                waifu.react_speaking(with_motion=not args.no_motion)
+                                if bubble_enabled and persona_name:
+                                    bubble_send(f"NAME {persona_name}", True)
+                                shown = True
+                            else:
+                                # Keep avatar visible across all explanation steps
+                                bump_hide_gen()
+                            _play_wav_chunk(
+                                wav_path,
+                                envelope,
+                                chunk_text,
+                                word_sched,
+                                waifu=waifu,
+                                avatar_enabled=avatar_enabled,
+                                bubble_enabled=bubble_enabled,
+                            )
+                    finally:
+                        current_player = None
+                        try:
+                            os.unlink(wav_path)
+                        except OSError:
+                            pass
+                elif tag == "step_end":
+                    step_idx = item[1]
+                    pause_ms = steps[step_idx].get("pause_ms", 0)
+                    if pause_ms > 0 and not stop_event.is_set():
+                        stop_event.wait(pause_ms / 1000.0)
+        else:
+            for step_idx, step in enumerate(steps):
+                if stop_event.is_set():
+                    break
+                session.apply_step(step, step_index=step_idx + 1)
+                pause_ms = step.get("pause_ms", 0)
+                if pause_ms > 0 and not stop_event.is_set():
+                    stop_event.wait(pause_ms / 1000.0)
+    finally:
+        if stop_event.is_set():
+            try:
+                session.clear()
+            except Exception:
+                pass
+        else:
+            try:
+                session.finish(clear_on_end=seq["clear_on_end"], end_ttl_ms=seq["end_ttl_ms"])
+            except Exception:
+                pass
+        session.close()
+
+        if avatar_enabled:
+            waifu.finish_speaking(thinking_after=args.thinking_after and not stop_event.is_set())
+            waifu.close()
+        if (shown or (has_speech and bubble_enabled)) and avatar_auto_hide and not args.no_auto_hide and not stop_event.is_set():
+            schedule_avatar_hide(avatar_hide_delay)
+
+        while not step_q.empty():
+            leftover = step_q.get_nowait()
+            if isinstance(leftover, tuple) and leftover and leftover[0] == "step_chunk":
+                try:
+                    os.unlink(leftover[3])
+                except OSError:
+                    pass
+        _release_tts_pid()
+
+    if stop_event.is_set() and producer_thread and producer_thread.is_alive():
+        os._exit(0)
+    return 0
+
+
 def main() -> int:
     cfg = load_config()
     default_lang = get_setting(cfg, "TTS_LANG", "auto")
@@ -471,6 +786,9 @@ def main() -> int:
     parser.add_argument("--no-auto-hide", action="store_true", help="Keep avatar visible after speaking")
     parser.add_argument("--thinking-after", action="store_true", help="Transition avatar to thinking pose after speaking")
     parser.add_argument("--no-motion", action="store_true", help="Skip TapBody gesture on speech start")
+    parser.add_argument("--sequence", default="", help="Run a synchronized Explanation Mode JSON sequence (path or '-' for stdin)")
+    parser.add_argument("--control-sock", default="", help="Control daemon Unix socket path for --sequence mode")
+    parser.add_argument("--frames-dir", default="", help="Optional directory to save per-step overlay PNGs in --sequence mode")
     parser.add_argument("--list-voices", action="store_true", help="List presets and built-in Kokoro voices")
     parser.add_argument("--validate-voice", default="", help="Validate a voice name, preset, or blend")
     parser.add_argument("--version", action="version", version=f"t3-chan-tts {VERSION}")
@@ -509,6 +827,17 @@ def main() -> int:
             print(str(e), file=sys.stderr)
             return 1
 
+    if args.sequence:
+        return run_tts_sequence(
+            args.sequence,
+            args,
+            avatar_enabled=avatar_enabled,
+            avatar_auto_hide=avatar_auto_hide,
+            avatar_hide_delay=avatar_hide_delay,
+            bubble_enabled=bubble_enabled,
+            persona_name=persona_name,
+        )
+
     raw_text = " ".join(args.text).strip() if args.text else sys.stdin.read().strip()
     if not raw_text:
         return 0
@@ -523,20 +852,7 @@ def main() -> int:
     if not chunks:
         return 0
 
-    os.makedirs(RUN_DIR, exist_ok=True)
-    try:
-        with open(PID_FILE) as f:
-            old_pid = int(f.read().strip())
-        if old_pid != os.getpid():
-            os.kill(old_pid, signal.SIGTERM)
-    except (OSError, ValueError):
-        pass
-
-    with open(PID_FILE, "w") as f:
-        f.write(str(os.getpid()))
-
-    signal.signal(signal.SIGTERM, handle_signal)
-    signal.signal(signal.SIGINT, handle_signal)
+    _claim_tts_pid_and_signals()
 
     audio_q: queue.Queue = queue.Queue(maxsize=2)
     waifu = WaifulandClient(avatar_enabled)
@@ -591,45 +907,15 @@ def main() -> int:
                         if bubble_enabled and persona_name:
                             bubble_send(f"NAME {persona_name}", True)
                         shown = True
-                    next_word_idx = 0
-                    if bubble_enabled:
-                        if word_sched:
-                            bubble_send(f"BOT {word_sched[0][1]}", bubble_enabled)
-                            next_word_idx = 1
-                        else:
-                            bubble_send(f"BOT {chunk_text}", bubble_enabled)
-                    current_player = subprocess.Popen(
-                        ["pw-play", wav_path],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
+                    _play_wav_chunk(
+                        wav_path,
+                        envelope,
+                        chunk_text,
+                        word_sched,
+                        waifu=waifu,
+                        avatar_enabled=avatar_enabled,
+                        bubble_enabled=bubble_enabled,
                     )
-                    if (envelope and avatar_enabled) or (word_sched and bubble_enabled):
-                        start_t = time.monotonic()
-                        frame_dt = 1.0 / LIPSYNC_FPS
-                        n_env = len(envelope)
-                        n_words = len(word_sched)
-                        while current_player.poll() is None and not stop_event.is_set():
-                            elapsed = time.monotonic() - start_t
-                            idx = int(elapsed * LIPSYNC_FPS)
-                            if envelope and avatar_enabled:
-                                val = envelope[idx] if idx < n_env else 0.0
-                                waifu.set_mouth(val)
-                            if bubble_enabled and next_word_idx < n_words:
-                                latest = None
-                                while next_word_idx < n_words and elapsed >= word_sched[next_word_idx][0]:
-                                    latest = word_sched[next_word_idx][1]
-                                    next_word_idx += 1
-                                if latest is not None:
-                                    bubble_send(f"BOT {latest}", bubble_enabled)
-                            next_t = start_t + (idx + 1) * frame_dt
-                            sleep_for = next_t - time.monotonic()
-                            if sleep_for > 0:
-                                time.sleep(min(sleep_for, 0.04))
-                    current_player.wait()
-                    if bubble_enabled and word_sched and next_word_idx < len(word_sched) and not stop_event.is_set():
-                        bubble_send(f"BOT {chunk_text}", bubble_enabled)
-                    if avatar_enabled:
-                        waifu.set_mouth(0.0, duration=0.15)
             finally:
                 current_player = None
                 try:
@@ -652,12 +938,7 @@ def main() -> int:
                     os.unlink(lpath)
                 except OSError:
                     pass
-        try:
-            with open(PID_FILE) as f:
-                if f.read().strip() == str(os.getpid()):
-                    os.unlink(PID_FILE)
-        except OSError:
-            pass
+        _release_tts_pid()
     if stop_event.is_set() and t.is_alive():
         os._exit(0)
     return 0

@@ -10,8 +10,8 @@ XDG_SHELL_XML := $(shell $(PKG_CONFIG) --variable=pkgdatadir wayland-protocols 2
 XDG_HDR := xdg-shell-client-protocol.h
 XDG_SRC := xdg-shell-protocol.c
 
-CFLAGS_EXTRA := $(shell $(PKG_CONFIG) --cflags wayland-client cairo)
-LDFLAGS_EXTRA := $(shell $(PKG_CONFIG) --libs wayland-client cairo) -lm
+CFLAGS_EXTRA := $(shell $(PKG_CONFIG) --cflags wayland-client wayland-cursor cairo) -pthread
+LDFLAGS_EXTRA := $(shell $(PKG_CONFIG) --libs wayland-client wayland-cursor cairo) -lm -pthread
 
 CFLAGS ?= -O2 -Wall -Wextra
 ALL_CFLAGS := $(CFLAGS) $(CFLAGS_EXTRA)

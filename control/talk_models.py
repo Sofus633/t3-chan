@@ -1,0 +1,400 @@
+"""Talk-model catalog and persistence for the overlay right-click menu."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+from typing import Any
+
+# Option ids T3 treats as the reasoning control. Carrying one of these onto a
+# different model leaves the previous model's reasoning in place.
+REASONING_OPTION_IDS = frozenset({
+    "reasoningEffort",
+    "effort",
+    "reasoning",
+    "variant",
+    "reasoning_effort",
+    "thinking_level",
+    "thought_level",
+})
+
+DEFAULT_CATALOG: tuple[tuple[str, str, str], ...] = (
+    ("", "", "Project default"),
+    ("grok", "grok-4.6", "Grok 4.6"),
+    ("grok", "grok-4.5", "Grok 4.5"),
+    ("cursor", "grok-4.6", "Cursor · Grok 4.6"),
+    ("cursor", "grok-4.7", "Cursor · Grok 4.7"),
+    ("cursor", "composer-2.5", "Composer 2.5"),
+    ("cursor", "claude-opus-5-5", "Cursor · Opus 5.5"),
+    ("antigravity", "gemini-4-neon", "Gemini 4 Neon"),
+    ("antigravity", "gemini-4-carbon", "Gemini 4 Carbon"),
+    ("antigravity", "claude-opus-5-5", "Antigravity · Opus 5.5"),
+    ("codex", "gpt-6-luna", "GPT-6 Luna"),
+    ("opencode", "opencode/big-pickle", "Big Pickle"),
+)
+
+
+def config_path() -> str:
+    explicit = os.environ.get("T3_CHAN_CONFIG", "").strip()
+    if explicit:
+        return explicit
+    xdg = os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config"))
+    return os.path.join(xdg, "t3-chan", "config")
+
+
+def thread_file_path() -> str:
+    return thread_candidates()[0]
+
+
+def thread_candidates() -> list[str]:
+    xdg = os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state"))
+    return [os.path.join(xdg, name, "current_thread") for name in ("t3-chan", "t3-voice")]
+
+
+def _default_config_path() -> str:
+    xdg = os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config"))
+    return os.path.join(xdg, "t3-chan", "config")
+
+
+def configs_to_write() -> list[str]:
+    """Primary t3-chan config, plus the live t3-voice config when we are writing the real one."""
+    primary = config_path()
+    paths = [primary]
+    try:
+        same = os.path.realpath(primary) == os.path.realpath(_default_config_path())
+    except OSError:
+        same = False
+    if not same:
+        return paths
+    voice = os.path.join(os.path.dirname(os.path.dirname(primary)), "t3-voice", "config")
+    if os.path.isfile(voice) and os.path.realpath(voice) not in {os.path.realpath(p) for p in paths}:
+        paths.append(voice)
+    return paths
+
+
+def settings_path() -> str:
+    explicit = os.environ.get("T3_CHAN_T3_SETTINGS", "").strip()
+    if explicit:
+        return explicit
+    home = os.environ.get("T3CODE_HOME", os.path.expanduser("~/.t3"))
+    return os.path.join(home, "userdata", "settings.json")
+
+
+def _cursor_catalog() -> tuple[tuple[str, str, str], ...]:
+    """Use Cursor's installed model catalog so the menu matches Cursor itself."""
+    home = os.environ.get("T3CODE_HOME", os.path.expanduser("~/.t3"))
+    path = os.path.join(home, "caches", "cursor.json")
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return tuple(row for row in DEFAULT_CATALOG if row[0] == "cursor")
+
+    models = data.get("models") if isinstance(data, dict) else None
+    if not isinstance(models, list):
+        return tuple(row for row in DEFAULT_CATALOG if row[0] == "cursor")
+    rows = []
+    for model in models:
+        if not isinstance(model, dict):
+            continue
+        slug = str(model.get("slug") or "").strip()
+        name = str(model.get("name") or slug).strip()
+        if slug and name:
+            rows.append(("cursor", slug, name))
+    return tuple(rows) or tuple(row for row in DEFAULT_CATALOG if row[0] == "cursor")
+
+
+def _read_config_map(path: str | None = None) -> dict[str, str]:
+    cfg: dict[str, str] = {}
+    path = path or config_path()
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return cfg
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        cfg[key.strip()] = val.strip().strip('"').strip("'")
+    return cfg
+
+
+def _write_config_var(key: str, val: str, path: str | None = None) -> None:
+    path = path or config_path()
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        text = ""
+    line = f'{key}="{val}"'
+    pat = re.compile(rf"^{re.escape(key)}=.*$", re.MULTILINE)
+    if pat.search(text):
+        text = pat.sub(line, text, count=1)
+    else:
+        text = text.rstrip("\n") + ("\n" if text.strip() else "") + line + "\n"
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def _write_config_vars(values: dict[str, str]) -> None:
+    for path in configs_to_write():
+        for key, val in values.items():
+            _write_config_var(key, val, path)
+
+
+def read_current_talk_model(path: str | None = None) -> dict[str, str]:
+    cfg = _read_config_map(path)
+    provider = str(cfg.get("T3_PROVIDER", "")).strip()
+    model = str(cfg.get("T3_MODEL", "")).strip()
+    return {"provider": provider, "model": model}
+
+
+def enabled_providers(settings_file: str | None = None) -> set[str] | None:
+    """Return enabled T3 provider instance ids, or None if settings are unavailable."""
+    path = settings_file or settings_path()
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    instances = data.get("providerInstances")
+    if not isinstance(instances, dict):
+        return None
+    enabled: set[str] = set()
+    for pid, inst in instances.items():
+        if isinstance(inst, dict) and inst.get("enabled") is False:
+            continue
+        enabled.add(str(pid))
+    return enabled or None
+
+
+def _clean_label(text: str) -> str:
+    return (
+        str(text or "")
+        .replace("|", "/")
+        .replace(":", " ")
+        .replace("\n", " ")
+        .replace("\r", " ")
+        .strip()
+    )[:42]
+
+
+def model_key(provider: str, model: str) -> str:
+    provider = str(provider or "").strip()
+    model = str(model or "").strip()
+    if not provider and not model:
+        return "default"
+    return f"{provider}/{model}"
+
+
+def catalog_entries(
+    *,
+    current: dict[str, str] | None = None,
+    enabled: set[str] | None = None,
+    catalog: tuple[tuple[str, str, str], ...] | None = None,
+) -> list[dict[str, Any]]:
+    current = current or {"provider": "", "model": ""}
+    cur_key = model_key(current.get("provider", ""), current.get("model", ""))
+    rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    source_catalog = catalog or tuple(
+        row for row in DEFAULT_CATALOG if row[0] != "cursor"
+    ) + _cursor_catalog()
+    for provider, model, label in source_catalog:
+        key = model_key(provider, model)
+        if key in seen:
+            continue
+        if provider and enabled is not None and provider not in enabled:
+            continue
+        seen.add(key)
+        rows.append({
+            "provider": provider,
+            "model": model,
+            "label": _clean_label(label),
+            "key": key,
+            "current": key == cur_key,
+        })
+    if cur_key not in seen:
+        provider = str(current.get("provider", "")).strip()
+        model = str(current.get("model", "")).strip()
+        label = _clean_label(model or "Project default")
+        if provider and model:
+            label = _clean_label(f"{provider} · {model}")
+        rows.insert(1 if rows else 0, {
+            "provider": provider,
+            "model": model,
+            "label": label,
+            "key": cur_key,
+            "current": True,
+        })
+    return rows
+
+
+def overlay_catalog_line(entries: list[dict[str, Any]]) -> str:
+    parts: list[str] = []
+    for row in entries:
+        parts.append(f"{row['key']}:{row['label']}")
+    return "|".join(parts)
+
+
+def list_talk_models() -> dict[str, Any]:
+    current = read_current_talk_model()
+    entries = catalog_entries(current=current, enabled=enabled_providers())
+    current_row = next((r for r in entries if r["current"]), entries[0] if entries else {
+        "provider": "", "model": "", "label": "Project default", "key": "default", "current": True,
+    })
+    return {
+        "ok": True,
+        "current": current_row,
+        "models": entries,
+        "overlay": overlay_catalog_line(entries),
+    }
+
+
+def _provider_cache_path(provider: str) -> str:
+    home = os.environ.get("T3CODE_HOME", os.path.expanduser("~/.t3"))
+    return os.path.join(home, "caches", f"{provider}.json")
+
+
+def reasoning_option_for(provider: str, model: str) -> dict[str, str] | None:
+    """Default reasoning option for this model, from the installed T3 catalog."""
+    provider = str(provider or "").strip()
+    model = str(model or "").strip()
+    if not provider or not model:
+        return None
+    try:
+        with open(_provider_cache_path(provider), encoding="utf-8", errors="replace") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    models = data.get("models") if isinstance(data, dict) else None
+    if not isinstance(models, list):
+        return None
+    match = next((row for row in models if isinstance(row, dict) and row.get("slug") == model), None)
+    if not isinstance(match, dict):
+        return None
+    descriptors = ((match.get("capabilities") or {}).get("optionDescriptors") or [])
+    if not isinstance(descriptors, list):
+        return None
+    for desc in descriptors:
+        if not isinstance(desc, dict) or desc.get("type") != "select":
+            continue
+        option_id = str(desc.get("id") or "").strip()
+        if desc.get("role") != "reasoning" and option_id not in REASONING_OPTION_IDS:
+            continue
+        value = desc.get("currentValue")
+        if not isinstance(value, str) or not value:
+            options = desc.get("options") if isinstance(desc.get("options"), list) else []
+            default = next((opt for opt in options if isinstance(opt, dict) and opt.get("isDefault")), None)
+            value = default.get("id") if isinstance(default, dict) else None
+        if isinstance(value, str) and value and option_id:
+            return {"id": option_id, "value": value}
+    return None
+
+
+def _read_thread_ids() -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for path in thread_candidates():
+        try:
+            tid = open(path, encoding="utf-8", errors="replace").read().strip()
+        except OSError:
+            continue
+        if tid and tid not in seen:
+            seen.add(tid)
+            found.append((path, tid))
+    return found
+
+
+def _clear_thread_files() -> None:
+    for path in thread_candidates():
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def _t3_bin() -> str:
+    explicit = os.environ.get("T3_CHAN_T3_BIN", "").strip()
+    if explicit:
+        return explicit
+    found = shutil.which("t3") or ""
+    if found:
+        return found
+    fallback = os.path.expanduser("~/.t3/bin/t3")
+    return fallback if os.access(fallback, os.X_OK) else ""
+
+
+def apply_model_to_open_threads(provider: str, model: str, reasoning: dict[str, str] | None) -> bool:
+    """Point the live T3 thread at this model and its own reasoning default.
+
+    Returns True when at least one open thread accepted the change. On failure
+    the caller drops the stored thread so the next message starts clean.
+    """
+    if os.environ.get("T3_CHAN_SKIP_MODEL_APPLY") == "1":
+        return False
+    if not provider or not model:
+        return False
+    t3 = _t3_bin()
+    if not t3:
+        return False
+    threads = _read_thread_ids()
+    if not threads:
+        return False
+    ok_any = False
+    for path, tid in threads:
+        cmd = [t3, "thread", "configure", tid, "--provider", provider, "--model", model]
+        if reasoning:
+            cmd.extend(["--option", f"{reasoning['id']}={reasoning['value']}"])
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+        except (OSError, subprocess.TimeoutExpired):
+            proc = None
+        if proc is not None and proc.returncode == 0:
+            ok_any = True
+            continue
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    return ok_any
+
+
+def set_talk_model(provider: str | None, model: str | None) -> dict[str, Any]:
+    provider = str(provider or "").strip()
+    model = str(model or "").strip()
+    if provider in ("default", "-"):
+        provider = ""
+        model = ""
+    if provider and not model:
+        return {"ok": False, "error": "model is required with provider"}
+    reasoning = reasoning_option_for(provider, model)
+    _write_config_vars({
+        "T3_PROVIDER": provider,
+        "T3_MODEL": model,
+        "T3_REASONING_OPTION": reasoning["id"] if reasoning else "",
+        "T3_REASONING_VALUE": reasoning["value"] if reasoning else "",
+    })
+    applied = apply_model_to_open_threads(provider, model, reasoning)
+    if not applied:
+        _clear_thread_files()
+    listed = list_talk_models()
+    return {
+        "ok": True,
+        "provider": provider,
+        "model": model,
+        "reasoning": reasoning,
+        "label": listed["current"]["label"],
+        "current": listed["current"],
+        "models": listed["models"],
+        "overlay": listed["overlay"],
+        "thread_reset": not applied,
+        "thread_updated": applied,
+    }

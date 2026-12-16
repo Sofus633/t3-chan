@@ -46,17 +46,20 @@ Hold a mouse button (or key), speak in English or French, and `t3-chan` transcri
 - **T3 Code bridge**: send / queue / nested sub-agent / new session voice commands
 - **Accessibility Type-to-Talk** (`t3-chan type`): press a global keybind (via `t3-chan probe --type` or your compositor) to open a quick typing overlay (`fuzzel` / `wofi` / `rofi` / `zenity` / GTK) with phrase history and `say:` AAC speak-aloud support — full feature parity without a microphone
 - **Pilot desktop control**: persistent `/dev/uinput` daemon, multi-monitor mapping, physical takeover + `ESC` panic, Excalidraw-style on-screen draw overlay (`t3-chan-draw`), and local-first / streaming vision Observe→Plan→Act loop
+- **Explanation Mode** (`t3-chan explain`): synchronized step-by-step Kokoro TTS narration paired with detached floating basic shapes (lines, arrows, circles, outline rects—never UI scenes or text cards). See [docs/EXPLANATION_MODE.md](docs/EXPLANATION_MODE.md).
 - **One-shot installer**: Arch, Debian/Ubuntu, Fedora, openSUSE, NixOS; compositor tips for Niri, Hyprland, Sway, KDE, GNOME, X11
 
 ### Spoken voice prefixes
 
 | English | French | Action |
 |---|---|---|
-| `New session …` | `Nouvelle session …` | Fresh T3 conversation |
-| `Sub-agent …` | `Sous-agent …` | Nested sub-agent in the active chat |
-| `Queue …` | `En file …` | Queue onto the active thread |
+| `New session …` | `Nouvelle session …` | Fresh T3 conversation (otherwise stays in the same session and lets the agent decide) |
+| `Sub-agent …` | `Sous-agent …` | Nested sub-agent in the active session (or immediate parallel task if busy, never queued) |
+| `Queue …` | `En file …` | Explicit opt-in queue onto the active thread (busy turns run in parallel by default) |
 | `Pilot …` / `Desktop control …` | n/a | Autonomous desktop control loop |
 | `Stop control` / `Hands off` | `Arrête le contrôle` | Abort control & release keys |
+| `Explanation mode …` / `Explain on screen …` | `Mode explication …` / `Explique sur l'écran …` | Synchronized spoken + detached basic-shape explanation sequence |
+| `Clear drawings` / `Clear the screen` | `Efface le dessin` / `Efface l'écran` | Clear on-screen explanation shapes immediately |
 
 ---
 
@@ -181,6 +184,7 @@ t3-chan say "Hello from Kokoro!"
 t3-chan voice list | set | pick
 t3-chan avatar show|hide|auto-hide|always-on|model <name>
 t3-chan control status|move|click|draw|run|stop|benchmark|…
+t3-chan explain --json '<json>' | --file <path> | --stdin | clear | "<topic>"
 t3-chan stop-tts
 ```
 
@@ -229,6 +233,7 @@ Settings live in `${XDG_CONFIG_HOME:-$HOME/.config}/t3-chan/config` (from [confi
 | `TTS_VOICE_EN` / `TTS_VOICE_FR` | Preset or Kokoro blend |
 | `AVATAR_ENABLED` / `BUBBLE_ENABLED` | Live2D + speech bubble |
 | `CONTROL_ENABLED` / `T3_CHAN_VISION_BACKEND` | Pilot desktop control |
+| `EXPLAIN_STYLE` / `EXPLAIN_END_TTL_MS` | Explanation Mode stroke style (`clean` / `excalidraw`) and auto-clear TTL |
 
 Compositor keybind tips (swallow mouse thumb buttons): [docs/COMPOSITORS.md](docs/COMPOSITORS.md).
 

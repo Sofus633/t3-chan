@@ -18,7 +18,18 @@ if REPO_ROOT not in sys.path:
 
 from control.daemon import ControlClient, ControlDaemon
 from control.display import DesktopGeometry, OutputRect, _build_geometry
-from control.draw_overlay import DrawOverlay, parse_color
+from control.draw_overlay import (
+    EXPLAIN_ALLOWED_TYPES,
+    DrawOverlay,
+    parse_color,
+    sanitize_explain_elements,
+)
+from control.explain import (
+    ExplainOverlaySession,
+    explain_topic,
+    normalize_sequence,
+    run_sequence,
+)
 from control.input_engine import ABS_MAX, AbortedByUser, InputEngine
 from control.pilot_loop import (
     HttpVisionBackend,
@@ -626,6 +637,674 @@ class TestVoiceCommandRouting(unittest.TestCase):
         ):
             kind, _ = self._parse(normal)
             self.assertEqual(kind, "KEEP", f"Incorrectly hijacked: {normal}")
+
+    def test_explain_and_clear_draw_voice_commands(self):
+        for phrase, expected_rest in (
+            ("explanation mode how the event loop works", "how the event loop works"),
+            ("Hey explain mode show the data flow", "show the data flow"),
+            ("explain on screen why this query is slow", "why this query is slow"),
+            ("mode explication montre le pipeline", "montre le pipeline"),
+            ("explique sur l'écran comment ça marche", "comment ça marche"),
+        ):
+            kind, rest = self._parse(phrase)
+            self.assertEqual(kind, "EXPLAIN", f"Failed for: {phrase}")
+            self.assertEqual(rest, expected_rest)
+
+        for phrase in ("clear drawings", "clear the screen", "clear screen", "efface le dessin", "efface l'écran"):
+            kind, _ = self._parse(phrase)
+            self.assertEqual(kind, "CLEAR_DRAW", f"Failed for: {phrase}")
+
+        # Normal questions containing "explain" must NOT hijack into EXPLAIN
+        for normal in (
+            "explain closures in JavaScript",
+            "can you explain why this unit test failed?",
+            "explique-moi la différence entre let et const",
+        ):
+            kind, _ = self._parse(normal)
+            self.assertEqual(kind, "KEEP", f"Incorrectly hijacked: {normal}")
+
+
+@unittest.skipUnless(HAS_PIL, "Pillow (PIL) not installed")
+class TestExplanationMode(unittest.TestCase):
+    def test_sanitize_explain_elements_strict_basic_shapes(self):
+        mixed = [
+            {"type": "line", "x1": 100, "y1": 100, "x2": 300, "y2": 100, "color": "cyan", "label": "Drop me", "group": "g1"},
+            {"type": "arrow", "x1": 100, "y1": 200, "x2": 400, "y2": 200, "arrow_size": 18, "caption": "No"},
+            {"type": "circle", "x": 500, "y": 500, "r": 50, "fill": "blue", "fill_opacity": 0.4, "bg": "black", "id": "c1"},
+            {"type": "rect", "x1": 200, "y1": 200, "x2": 400, "y2": 350, "background": "red", "panel": True, "shadow_card": True},
+            {"type": "text", "x": 100, "y": 100, "text": "UI card"},
+            {"type": "label", "x": 100, "y": 100, "text": "Pill"},
+            {"type": "callout", "x1": 100, "y1": 100, "x2": 200, "y2": 200, "label": "Callout"},
+            {"type": "badge", "x": 100, "y": 100, "text": "1"},
+            {"type": "image", "path": "/tmp/a.png", "x": 10, "y": 10},
+            {"type": "highlight", "x1": 10, "y1": 10, "x2": 50, "y2": 50},
+            {"type": "unknown_widget", "x": 10, "y": 10},
+            "not-a-dict",
+        ]
+        cleaned = sanitize_explain_elements(mixed)
+        self.assertEqual([e["type"] for e in cleaned], ["line", "arrow", "circle", "rect"])
+        for el in cleaned:
+            for forbidden in ("label", "text", "caption", "fill", "bg", "background", "panel", "shadow_card", "fill_opacity"):
+                self.assertNotIn(forbidden, el)
+        self.assertEqual(cleaned[0]["group"], "g1")
+        self.assertEqual(cleaned[1]["arrow_size"], 18)
+        self.assertEqual(cleaned[2]["id"], "c1")
+
+        # Verify all EXPLAIN_ALLOWED_TYPES survive sanitization (write/handwrite require text)
+        all_allowed = [
+            {"type": t, "x": 100, "y": 100, **({"text": "ok", "fill": "red", "panel": True} if t in ("write", "handwrite") else {})}
+            for t in EXPLAIN_ALLOWED_TYPES
+        ]
+        sanitized_all = sanitize_explain_elements(all_allowed)
+        self.assertEqual(len(sanitized_all), len(EXPLAIN_ALLOWED_TYPES))
+        write_els = [e for e in sanitized_all if e["type"] in ("write", "handwrite")]
+        self.assertEqual(len(write_els), 2)
+        for we in write_els:
+            self.assertEqual(we["text"], "ok")
+            self.assertNotIn("fill", we)
+            self.assertNotIn("panel", we)
+        # Empty write is dropped cleanly
+        self.assertEqual(sanitize_explain_elements([{"type": "write", "x": 100, "y": 100, "text": "   "}]), [])
+
+    def test_circle_aspect_ratio_is_true_circle_on_widescreen(self):
+        from PIL import Image
+
+        # 16:9 widescreen canvas (1600x900)
+        geom = _build_geometry("niri", [OutputRect("DP-1", 0, 0, 1600, 900, 1.0, True)])
+        overlay = DrawOverlay(geometry=geom, dry_run=True)
+        try:
+            # norm1000 circle
+            overlay.draw_scheme(
+                elements=[{"type": "circle", "x": 500, "y": 500, "r": 100, "color": "cyan", "width": 4}],
+                clear=True,
+                style="clean",
+                mode="explain",
+            )
+            img = overlay.render()
+            bbox = img.getchannel("A").getbbox()
+            self.assertIsNotNone(bbox)
+            bw = bbox[2] - bbox[0]
+            bh = bbox[3] - bbox[1]
+            # True circle: bounding width and height stay nearly equal (not 1.78x widescreen oval!)
+            self.assertLess(abs(bw - bh) / float(max(bw, bh)), 0.14, f"Circle squashed on 16:9 canvas: {bw}x{bh}")
+            # Center pixel must be completely transparent (no fill card!)
+            self.assertEqual(img.getpixel((800, 450))[3], 0)
+
+            # norm1 circle
+            overlay.draw_scheme(
+                elements=[{"type": "circle", "x": 0.5, "y": 0.5, "r": 0.1, "color": "amber", "width": 4}],
+                clear=True,
+                coord_space="norm1",
+                style="clean",
+                mode="explain",
+            )
+            bbox2 = overlay.render().getchannel("A").getbbox()
+            bw2, bh2 = bbox2[2] - bbox2[0], bbox2[3] - bbox2[1]
+            self.assertLess(abs(bw2 - bh2) / float(max(bw2, bh2)), 0.14)
+
+            # focused pixel circle
+            overlay.draw_scheme(
+                elements=[{"type": "circle", "x": 400, "y": 400, "r": 60, "color": "rose", "width": 4}],
+                clear=True,
+                coord_space="focused",
+                style="clean",
+                mode="explain",
+            )
+            bbox3 = overlay.render().getchannel("A").getbbox()
+            bw3, bh3 = bbox3[2] - bbox3[0], bbox3[3] - bbox3[1]
+            self.assertLess(abs(bw3 - bh3) / float(max(bw3, bh3)), 0.14)
+        finally:
+            overlay.close()
+
+    def test_explain_mode_forces_no_panel_adds_halo_and_supports_remove_group(self):
+        geom = _build_geometry("niri", [OutputRect("DP-1", 0, 0, 800, 600, 1.0, True)])
+        overlay = DrawOverlay(geometry=geom, dry_run=True)
+        try:
+            res = overlay.draw_scheme(
+                elements=[
+                    {"type": "line", "x1": 200, "y1": 500, "x2": 600, "y2": 500, "color": "white", "width": 4, "group": "g1", "label": "Ignored"},
+                    {"type": "rect", "x1": 200, "y1": 200, "x2": 400, "y2": 350, "color": "cyan", "fill": "blue", "group": "g2"},
+                    {"type": "text", "x": 100, "y": 100, "text": "Should drop", "group": "g1"},
+                    {"type": "callout", "x1": 100, "y1": 100, "x2": 200, "y2": 200, "label": "Drop"},
+                ],
+                style="clean",
+                panel=True,  # Must be forced False in explain mode
+                mode="explain",
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["mode"], "explain")
+            self.assertFalse(res["panel"])
+            self.assertFalse(overlay.show_panel)
+            self.assertEqual(res["elements"], 2)
+
+            img = overlay.render()
+            # Top center edit-panel area must remain completely transparent (no panel HUD)
+            self.assertEqual(img.getpixel((400, 25))[3], 0)
+            # Center of rect must remain transparent (fill stripped)
+            self.assertEqual(img.getpixel((240, 165))[3], 0)
+            # Organic bowed line near y=300 (500/1000 * 600): bright white stroke + dark halo in column x=320
+            col_pixels = [img.getpixel((320, yy)) for yy in range(270, 331)]
+            has_bright_stroke = any(px[3] > 200 and px[0] > 200 for px in col_pixels)
+            has_dark_halo = any(px[3] > 20 and px[0] < 90 and px[1] < 90 for px in col_pixels)
+            self.assertTrue(has_bright_stroke, "Expected bright organic line stroke near y=300")
+            self.assertTrue(has_dark_halo, "Expected dark readability halo adjacent to stroke")
+
+            # Remove group g1 -> only g2 remains
+            rg = overlay.remove_group("g1")
+            self.assertTrue(rg["ok"])
+            self.assertEqual(rg["removed"], 1)
+            self.assertEqual(rg["elements"], 1)
+            self.assertEqual(overlay.elements[0]["group"], "g2")
+
+            # Subsequent normal mode draw still allows text + panel (no sticky explain mode)
+            norm = overlay.draw_scheme(
+                elements=[{"type": "text", "x": 100, "y": 100, "text": "Normal text"}],
+                clear=True,
+                panel=True,
+            )
+            self.assertEqual(norm["mode"], "normal")
+            self.assertTrue(norm["panel"])
+            self.assertEqual(norm["elements"], 1)
+        finally:
+            overlay.close()
+
+    def test_daemon_rpc_explain_mode_and_remove_group(self):
+        with tempfile.TemporaryDirectory() as td:
+            sock = os.path.join(td, "ctl.sock")
+            daemon = ControlDaemon(sock_path=sock, dry_run=True, enable_takeover=False)
+            t = threading.Thread(target=daemon.serve_forever, daemon=True)
+            t.start()
+            client = ControlClient(sock_path=sock, timeout=5.0)
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and not client.is_running():
+                time.sleep(0.02)
+            self.assertTrue(client.is_running())
+            try:
+                r1 = client.call({
+                    "op": "draw",
+                    "mode": "explain",
+                    "panel": True,
+                    "style": "clean",
+                    "elements": [
+                        {"type": "circle", "x": 300, "y": 300, "r": 45, "color": "cyan", "group": "intro", "id": "c-intro"},
+                        {"type": "arrow", "x1": 350, "y1": 300, "x2": 600, "y2": 300, "color": "amber", "group": "flow", "id": "a-flow"},
+                        {"type": "text", "x": 100, "y": 100, "text": "Drop me"},
+                    ],
+                })
+                self.assertTrue(r1["ok"])
+                self.assertEqual(r1["mode"], "explain")
+                self.assertFalse(r1["panel"])
+                self.assertEqual(r1["elements"], 2)
+
+                r2 = client.call({"op": "draw", "action": "remove_group", "group": "intro"})
+                self.assertTrue(r2["ok"])
+                self.assertEqual(r2["removed"], 1)
+                self.assertEqual(r2["elements"], 1)
+
+                r3 = client.call({"op": "draw", "action": "remove", "element_id": "a-flow"})
+                self.assertTrue(r3["ok"])
+                self.assertEqual(r3["removed"], 1)
+                self.assertEqual(r3["elements"], 0)
+
+                # ExplainOverlaySession talking to live ControlDaemon
+                with ExplainOverlaySession(sock_path=sock, dry_run=False, prefer_daemon=True) as sess:
+                    self.assertTrue(sess.using_daemon)
+                    sess.start(clear_on_start=True)
+                    s1 = sess.apply_step({
+                        "say": "Step 1",
+                        "draw": [{"type": "circle", "x": 300, "y": 300, "r": 40, "group": "s1"}],
+                    }, step_index=1)
+                    self.assertTrue(s1["ok"])
+                    self.assertEqual(s1["elements"], 1)
+                    s2 = sess.apply_step({
+                        "say": "Step 2",
+                        "remove_group": ["s1"],
+                        "draw": [{"type": "line", "x1": 100, "y1": 100, "x2": 500, "y2": 500}],
+                    }, step_index=2)
+                    self.assertTrue(s2["ok"])
+                    self.assertEqual(s2["elements"], 1)
+                    sess.finish(clear_on_end=True)
+                    self.assertEqual(len(daemon.engine.draw_overlay.elements), 0)
+            finally:
+                daemon.shutdown()
+                t.join(timeout=2.0)
+
+    def test_normalize_sequence_and_session_frames_and_run_sequence(self):
+        from PIL import Image
+
+        seq = normalize_sequence([
+            {
+                "say": "Step one",
+                "draw": [
+                    {"type": "circle", "x": 300, "y": 400, "r": 50, "color": "cyan", "fill": "blue", "group": "s1"},
+                    {"type": "badge", "x": 100, "y": 100, "text": "1"},
+                ],
+            },
+            {
+                "say": "Step two",
+                "remove_group": "s1",
+                "draw": [
+                    {"type": "curved_arrow", "x1": 300, "y1": 400, "x2": 700, "y2": 400, "color": "amber", "label": "No pill"},
+                ],
+                "pause_ms": 0,
+            },
+        ])
+        self.assertEqual(seq["style"], "clean")
+        self.assertEqual(seq["coord_space"], "norm1000")
+        self.assertTrue(seq["clear_on_start"])
+        self.assertFalse(seq["clear_on_end"])
+        self.assertEqual(seq["end_ttl_ms"], 5000)
+        self.assertEqual(len(seq["steps"]), 2)
+        self.assertEqual(len(seq["steps"][0]["draw"]), 1)
+        self.assertNotIn("fill", seq["steps"][0]["draw"][0])
+        self.assertEqual(seq["steps"][1]["remove_group"], ["s1"])
+        self.assertNotIn("label", seq["steps"][1]["draw"][0])
+
+        geom = _build_geometry("niri", [OutputRect("DP-1", 0, 0, 800, 600, 1.0, True)])
+        with tempfile.TemporaryDirectory() as td:
+            frames_dir = os.path.join(td, "frames")
+            res = run_sequence(
+                seq,
+                use_tts=False,
+                dry_run=True,
+                save_frames_dir=frames_dir,
+                geometry=geom,
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["steps_run"], 2)
+            self.assertEqual(res["elements_drawn"], 2)
+            self.assertEqual(len(res["frames"]), 2)
+            for fp in res["frames"]:
+                self.assertTrue(os.path.isfile(fp))
+                im = Image.open(fp)
+                self.assertEqual(im.size, (800, 600))
+                self.assertIsNotNone(im.getchannel("A").getbbox())
+
+    def test_run_sequence_delegates_to_tts_bin(self):
+        with tempfile.TemporaryDirectory() as td:
+            capture_file = os.path.join(td, "captured.json")
+            fake_tts = os.path.join(td, "fake-tts")
+            with open(fake_tts, "w", encoding="utf-8") as f:
+                f.write(
+                    "#!/usr/bin/env python3\n"
+                    "import json, sys\n"
+                    "idx = sys.argv.index('--sequence')\n"
+                    "data = json.load(open(sys.argv[idx + 1]))\n"
+                    f"json.dump({{'argv': sys.argv[1:], 'seq': data}}, open({capture_file!r}, 'w'))\n"
+                )
+            os.chmod(fake_tts, 0o755)
+
+            res = run_sequence(
+                {
+                    "steps": [
+                        {
+                            "say": "Look at this circle.",
+                            "draw": [
+                                {"type": "circle", "x": 400, "y": 400, "r": 50, "fill": "red"},
+                                {"type": "text", "x": 100, "y": 100, "text": "Dropped"},
+                            ],
+                        }
+                    ]
+                },
+                use_tts=True,
+                tts_bin=fake_tts,
+                dry_run=False,
+                clear_on_end=True,
+            )
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["tts"])
+            self.assertEqual(res["steps_run"], 1)
+            self.assertEqual(res["elements_drawn"], 1)
+
+            with open(capture_file, encoding="utf-8") as cf:
+                captured = json.load(cf)
+            self.assertIn("--sequence", captured["argv"])
+            self.assertTrue(captured["seq"]["clear_on_end"])
+            self.assertEqual(len(captured["seq"]["steps"][0]["draw"]), 1)
+            self.assertNotIn("fill", captured["seq"]["steps"][0]["draw"][0])
+
+    def test_explain_topic_with_scripted_vision_backend(self):
+        class ExplainBackend(VisionBackend):
+            name = "scripted-explain"
+
+            def plan(self, goal, frame, history, window_info):
+                return {
+                    "style": "clean",
+                    "steps": [
+                        {
+                            "say": "Here is the input.",
+                            "draw": [
+                                {"type": "circle", "x": 250, "y": 300, "r": 40, "color": "cyan"},
+                                {"type": "callout", "x1": 100, "y1": 100, "x2": 200, "y2": 200, "label": "Drop"},
+                            ],
+                        },
+                        {
+                            "say": "And it flows right here.",
+                            "draw": [{"type": "arrow", "x1": 300, "y1": 300, "x2": 650, "y2": 300, "color": "amber"}],
+                        },
+                    ],
+                }
+
+        geom = _build_geometry("niri", [OutputRect("DP-1", 0, 0, 800, 600, 1.0, True)])
+        res = explain_topic(
+            "data flow",
+            backend=ExplainBackend(),
+            use_tts=False,
+            dry_run=True,
+            skip_capture=True,
+            geometry=geom,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["topic"], "data flow")
+        self.assertEqual(res["steps_run"], 2)
+        self.assertEqual(res["elements_drawn"], 2)
+        self.assertEqual(len(res["sequence"]["steps"][0]["draw"]), 1)
+
+    def test_cli_explain_and_draw_subcommands(self):
+        ctl = os.path.join(REPO_ROOT, "bin", "t3-chan-control")
+        seq_json = json.dumps({
+            "steps": [
+                {"say": "First", "draw": [{"type": "circle", "x": 300, "y": 300, "r": 40, "color": "cyan", "group": "g1"}]},
+                {"say": "Second", "remove_group": "g1", "draw": [{"type": "arrow", "x1": 300, "y1": 300, "x2": 600, "y2": 300, "color": "rose"}]},
+            ]
+        })
+        with tempfile.TemporaryDirectory() as td:
+            frames_dir = os.path.join(td, "cli_frames")
+            r = subprocess.run(
+                [ctl, "--dry-run", "explain", "--json", seq_json, "--frames-dir", frames_dir],
+                capture_output=True, text=True, check=True,
+            )
+            out = json.loads(r.stdout)
+            self.assertTrue(out["ok"])
+            self.assertEqual(out["steps_run"], 2)
+            self.assertEqual(len(out["frames"]), 2)
+
+            # --file mode with --dry-run placed after explain
+            seq_file = os.path.join(td, "seq.json")
+            with open(seq_file, "w", encoding="utf-8") as f:
+                f.write(seq_json)
+            r_file = subprocess.run(
+                [ctl, "explain", "--dry-run", "--file", seq_file, "--clear-on-end"],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertTrue(json.loads(r_file.stdout)["ok"])
+
+            # --stdin mode
+            r_stdin = subprocess.run(
+                [ctl, "explain", "--dry-run", "--stdin"],
+                input=seq_json, capture_output=True, text=True, check=True,
+            )
+            self.assertTrue(json.loads(r_stdin.stdout)["ok"])
+
+            # explain clear
+            r_clr = subprocess.run(
+                [ctl, "--dry-run", "explain", "clear"],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertTrue(json.loads(r_clr.stdout)["ok"])
+
+            # draw scheme --explain sanitizes disallowed shapes and forces panel=False
+            mixed_scheme = json.dumps([
+                {"type": "arrow", "x1": 100, "y1": 100, "x2": 400, "y2": 200, "color": "cyan", "label": "Strip"},
+                {"type": "text", "x": 100, "y": 100, "text": "Drop"},
+            ])
+            r_sch = subprocess.run(
+                [ctl, "--dry-run", "draw", "--panel", "scheme", "--explain", mixed_scheme],
+                capture_output=True, text=True, check=True,
+            )
+            sch_out = json.loads(r_sch.stdout)
+            self.assertTrue(sch_out["ok"])
+            self.assertEqual(sch_out["mode"], "explain")
+            self.assertFalse(sch_out["panel"])
+            self.assertEqual(sch_out["elements"], 1)
+
+            # draw remove & draw remove-group
+            r_rem = subprocess.run([ctl, "--dry-run", "draw", "remove", "el-1"], capture_output=True, text=True, check=True)
+            self.assertTrue(json.loads(r_rem.stdout)["ok"])
+            r_rg = subprocess.run([ctl, "--dry-run", "draw", "remove-group", "g1"], capture_output=True, text=True, check=True)
+            self.assertTrue(json.loads(r_rg.stdout)["ok"])
+
+            # explain skins CLI
+            r_sk = subprocess.run([ctl, "--dry-run", "explain", "skins"], capture_output=True, text=True, check=True)
+            sk_out = json.loads(r_sk.stdout)
+            self.assertTrue(sk_out["ok"])
+            self.assertIn("witch", [s["name"] for s in sk_out["skins"]])
+
+    def test_persona_skins_handwriting_and_progressive_tracing(self):
+        from control.explain_skins import EXPLAIN_SKINS, resolve_explain_skin
+        from control.handwriting import text_to_handwriting_strokes
+
+        # Persona / avatar auto-resolution
+        self.assertEqual(resolve_explain_skin("auto", avatar_model="Mao", query_waifuland=False).name, "witch")
+        self.assertEqual(resolve_explain_skin("auto", avatar_model="Hiyori", query_waifuland=False).name, "chalk")
+        self.assertEqual(resolve_explain_skin("auto", avatar_model="Haru", query_waifuland=False).name, "ink")
+        self.assertEqual(resolve_explain_skin("auto", avatar_model="Rice", query_waifuland=False).name, "celestial")
+        self.assertEqual(resolve_explain_skin("auto", persona_name="CyberBot", query_waifuland=False).name, "neon")
+        self.assertEqual(resolve_explain_skin("chalk", avatar_model="Mao", query_waifuland=False).name, "chalk")
+        self.assertIn("witch", EXPLAIN_SKINS)
+
+        # Single-line handwriting produces non-empty organic strokes
+        strokes = text_to_handwriting_strokes("root -> 10", 400.0, 200.0, size=34.0)
+        self.assertGreater(len(strokes), 5)
+
+        geom = _build_geometry("niri", [OutputRect("DP-1", 0, 0, 1200, 800, 1.0, True)])
+        overlay = DrawOverlay(geometry=geom, dry_run=True)
+        try:
+            active_els = [
+                {"type": "arrow", "x1": 200, "y1": 250, "x2": 750, "y2": 250, "color": "magic", "width": 5, "_explain": True},
+                {"type": "write", "x": 480, "y": 170, "text": "root", "size": 36, "color": "gold", "_explain": True},
+            ]
+            # Progressive trace grows monotonically in visible pixel area
+            f20 = overlay.render_trace_frame(active_els, 0.20, skin="witch", frame_time=0.2, show_tip=True)
+            f60 = overlay.render_trace_frame(active_els, 0.60, skin="witch", frame_time=0.6, show_tip=True)
+            f100 = overlay.render_trace_frame(active_els, 1.00, skin="witch", frame_time=1.0, show_tip=False)
+
+            nz20 = sum(1 for a in f20.getchannel("A").tobytes() if a > 0)
+            nz60 = sum(1 for a in f60.getchannel("A").tobytes() if a > 0)
+            nz100 = sum(1 for a in f100.getchannel("A").tobytes() if a > 0)
+            self.assertGreater(nz20, 100)
+            self.assertGreater(nz60, nz20)
+            self.assertGreater(nz100, nz60)
+
+            # Verify floating handwriting has no solid rectangular background card around it
+            # Corners right next to the text should remain transparent
+            self.assertEqual(f100.getpixel((10, 10))[3], 0)
+
+            # Verify organic arrow actually bows off the rigid straight horizontal chord y=200 (250/1000*800)
+            arrow_strokes = overlay._element_to_organic_strokes(active_els[0], EXPLAIN_SKINS["witch"])
+            shaft_ys = [pt[1] for pt in arrow_strokes[0].points]
+            self.assertGreater(max(abs(yy - 200.0) for yy in shaft_ys), 3.0)
+
+            # Regression test: dashed organic ellipse/rect/curved_arrow never hit float-mod loop
+            dashed_els = [
+                {"type": "ellipse", "cx": 705, "cy": 505, "rx": 155, "ry": 225, "color": "violet", "width": 3, "dashed": True, "_explain": True},
+                {"type": "rect", "x1": 195, "y1": 385, "x2": 465, "y2": 735, "color": "cyan", "width": 3, "dashed": True, "_explain": True},
+            ]
+            fdash = overlay.render_trace_frame(dashed_els, 1.0, skin="witch", frame_time=1.0, show_tip=False)
+            self.assertIsNotNone(fdash.getchannel("A").getbbox())
+        finally:
+            overlay.close()
+
+    def test_talk_model_catalog_and_config_roundtrip(self):
+        from control.talk_models import catalog_entries, list_talk_models, model_key, set_talk_model
+
+        rows = catalog_entries(
+            current={"provider": "grok", "model": "grok-4.6"},
+            enabled={"grok", "cursor"},
+        )
+        keys = [r["key"] for r in rows]
+        self.assertIn("default", keys)
+        self.assertIn("grok/grok-4.6", keys)
+        self.assertIn("cursor/grok-4.6", keys)
+        self.assertNotIn("antigravity/gemini-4-neon", keys)
+        self.assertTrue(next(r for r in rows if r["key"] == "grok/grok-4.6")["current"])
+        self.assertEqual(model_key("opencode", "opencode/big-pickle"), "opencode/opencode/big-pickle")
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = os.path.join(td, "config")
+            state = os.path.join(td, "state")
+            os.makedirs(state, exist_ok=True)
+            thread = os.path.join(state, "t3-chan", "current_thread")
+            os.makedirs(os.path.dirname(thread), exist_ok=True)
+            with open(cfg, "w", encoding="utf-8") as f:
+                f.write('T3_PROVIDER=""\nT3_MODEL=""\n')
+            with open(thread, "w", encoding="utf-8") as f:
+                f.write("mcp:old-thread\n")
+            cache = os.path.join(td, "t3home", "caches")
+            os.makedirs(cache, exist_ok=True)
+            with open(os.path.join(cache, "grok.json"), "w", encoding="utf-8") as f:
+                json.dump({
+                    "models": [{
+                        "slug": "grok-4.6",
+                        "capabilities": {"optionDescriptors": [{
+                            "id": "reasoningEffort",
+                            "label": "Reasoning",
+                            "type": "select",
+                            "role": "reasoning",
+                            "currentValue": "high",
+                            "options": [
+                                {"id": "low", "label": "Low"},
+                                {"id": "high", "label": "High", "isDefault": True},
+                            ],
+                        }]},
+                    }, {
+                        "slug": "grok-4.5",
+                        "capabilities": {"optionDescriptors": [{
+                            "id": "reasoningEffort",
+                            "type": "select",
+                            "currentValue": "low",
+                            "options": [{"id": "low", "label": "Low", "isDefault": True}],
+                        }]},
+                    }]
+                }, f)
+            old = dict(os.environ)
+            try:
+                os.environ["T3_CHAN_CONFIG"] = cfg
+                os.environ["XDG_STATE_HOME"] = state
+                os.environ["T3CODE_HOME"] = os.path.join(td, "t3home")
+                os.environ["T3_CHAN_T3_SETTINGS"] = os.path.join(td, "missing-settings.json")
+                os.environ["T3_CHAN_SKIP_MODEL_APPLY"] = "1"
+                from control.talk_models import reasoning_option_for
+                self.assertEqual(reasoning_option_for("grok", "grok-4.6"), {"id": "reasoningEffort", "value": "high"})
+                self.assertEqual(reasoning_option_for("grok", "grok-4.5")["value"], "low")
+                self.assertIsNone(reasoning_option_for("grok", "missing"))
+                listed = list_talk_models()
+                self.assertTrue(listed["ok"])
+                self.assertEqual(listed["current"]["key"], "default")
+                res = set_talk_model("grok", "grok-4.6")
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["provider"], "grok")
+                self.assertEqual(res["model"], "grok-4.6")
+                self.assertEqual(res["reasoning"], {"id": "reasoningEffort", "value": "high"})
+                self.assertEqual(res["current"]["key"], "grok/grok-4.6")
+                self.assertFalse(os.path.exists(thread))
+                with open(cfg, encoding="utf-8") as f:
+                    text = f.read()
+                self.assertIn('T3_PROVIDER="grok"', text)
+                self.assertIn('T3_MODEL="grok-4.6"', text)
+                self.assertIn('T3_REASONING_OPTION="reasoningEffort"', text)
+                self.assertIn('T3_REASONING_VALUE="high"', text)
+                res = set_talk_model("grok", "grok-4.5")
+                self.assertEqual(res["reasoning"]["value"], "low")
+                with open(cfg, encoding="utf-8") as f:
+                    text = f.read()
+                self.assertIn('T3_REASONING_VALUE="low"', text)
+                self.assertNotIn('T3_REASONING_VALUE="high"', text)
+            finally:
+                os.environ.clear()
+                os.environ.update(old)
+
+    def test_daemon_talk_model_from_overlay_and_close_hides_bubbles(self):
+        with tempfile.TemporaryDirectory() as td:
+            sock = os.path.join(td, "ctl.sock")
+            bubble = os.path.join(td, "bubble.sock")
+            cfg = os.path.join(td, "config")
+            with open(cfg, "w", encoding="utf-8") as f:
+                f.write('T3_PROVIDER=""\nT3_MODEL=""\n')
+            received: list[str] = []
+            stop = threading.Event()
+
+            def bubble_server():
+                try:
+                    os.unlink(bubble)
+                except OSError:
+                    pass
+                srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                srv.bind(bubble)
+                srv.listen(8)
+                srv.settimeout(0.2)
+                while not stop.is_set():
+                    try:
+                        conn, _ = srv.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    try:
+                        data = conn.recv(256).decode("utf-8", errors="replace")
+                        received.append(data)
+                    finally:
+                        conn.close()
+                srv.close()
+
+            bt = threading.Thread(target=bubble_server, daemon=True)
+            old = dict(os.environ)
+            os.environ["T3_CHAN_CONFIG"] = cfg
+            os.environ["T3_CHAN_BUBBLE_SOCK"] = bubble
+            os.environ["T3_CHAN_T3_SETTINGS"] = os.path.join(td, "missing.json")
+            os.environ["T3_CHAN_SKIP_MODEL_APPLY"] = "1"
+            os.environ["XDG_STATE_HOME"] = td
+            import control.daemon as daemon_mod
+            old_bubble = daemon_mod.BUBBLE_SOCK
+            daemon_mod.BUBBLE_SOCK = bubble
+            bt.start()
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not os.path.exists(bubble):
+                time.sleep(0.01)
+            daemon = ControlDaemon(sock_path=sock, dry_run=True, enable_takeover=False)
+            t = threading.Thread(target=daemon.serve_forever, daemon=True)
+            t.start()
+            client = ControlClient(sock_path=sock, timeout=5.0)
+            ready = time.monotonic() + 3.0
+            while time.monotonic() < ready and not client.is_running():
+                time.sleep(0.02)
+            self.assertTrue(client.is_running())
+            try:
+                listed = client.call({"op": "list_models"})
+                self.assertTrue(listed["ok"])
+                self.assertIn("overlay", listed)
+                self.assertTrue(listed["overlay"])
+
+                paused = client.call({"op": "draw", "action": "pause_ttl"})
+                self.assertTrue(paused["ok"])
+                self.assertTrue(paused.get("ttl_paused"))
+
+                hidden = client.call({"op": "draw", "action": "hide", "from_overlay": True})
+                self.assertTrue(hidden["ok"])
+                self.assertTrue(hidden.get("user_hidden"))
+
+                shown = client.call({"op": "draw", "action": "show", "from_overlay": True})
+                self.assertTrue(shown["ok"])
+                self.assertFalse(shown.get("user_hidden"))
+
+                cleared = client.call({"op": "draw", "action": "clear", "from_overlay": True})
+                self.assertTrue(cleared["ok"])
+                deadline2 = time.monotonic() + 1.0
+                while time.monotonic() < deadline2 and not any("HIDE" in x for x in received):
+                    time.sleep(0.02)
+                self.assertTrue(any("HIDE" in x for x in received), f"bubble cmds={received}")
+
+                setr = client.call({"op": "set_model", "provider": "grok", "model": "grok-4.6"})
+                self.assertTrue(setr["ok"])
+                self.assertEqual(setr["provider"], "grok")
+                self.assertEqual(setr["model"], "grok-4.6")
+            finally:
+                stop.set()
+                daemon.shutdown()
+                t.join(timeout=2.0)
+                daemon_mod.BUBBLE_SOCK = old_bubble
+                os.environ.clear()
+                os.environ.update(old)
 
 
 if __name__ == "__main__":

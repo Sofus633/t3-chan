@@ -336,6 +336,9 @@ install_avatar() {
         run git clone -b "$WAIFULAND_BRANCH" "$WAIFULAND_REPO" "$wfdir"
         run git -C "$wfdir" checkout "$WAIFULAND_COMMIT" || true
     fi
+    if [[ -x "$REPO_DIR/waifuland-overlay/apply.sh" ]]; then
+        run bash "$REPO_DIR/waifuland-overlay/apply.sh" "$wfdir"
+    fi
     if [[ ! -x "$wfdir/build/bin/waifuland" ]]; then
         run bash -c "cd '$wfdir' && ./install.sh"
     fi

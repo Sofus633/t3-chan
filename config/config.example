@@ -26,11 +26,14 @@ PTT_DEBOUNCE_MS=100
 # Default project directory or T3 project ID when starting a new voice thread.
 T3_PROJECT="$HOME"
 # Optional provider & model override for new threads (leave empty to use your T3 project default).
+# Change from the on-screen overlay: right-click the explanation and choose Talk model.
+# Or: t3-chan model list / t3-chan model set grok grok-4.6
 T3_PROVIDER=""
 T3_MODEL=""
 # Append a concise voice-mode instruction on the first message of a new voice thread.
 VOICE_HINT=1
-# If the active voice thread is busy, route new speech to a parallel sub-agent (1) or queue (0).
+# When the active voice thread is busy, run new speech immediately in parallel (1, default, never queues)
+# instead of queuing onto the busy turn (0). When the main thread is free, speech always goes directly to it.
 BUSY_DEFAULT_SUBAGENT=1
 
 # ── Speech-to-Text (whisper.cpp) ────────────────────────────────────────────
@@ -95,6 +98,15 @@ T3_CHAN_STREAM_FPS=2.0
 T3_CHAN_STREAM_FRAMES=3
 # Safety guardrail: maximum Observe->Plan->Act steps per autonomous goal.
 CONTROL_MAX_STEPS=15
+
+# ── Explanation Mode (Synchronized Speech + Organic Tracing Basic Shapes) ───
+# Default stroke style: "clean" (natural organic strokes) or "excalidraw" (extra sketchy).
+EXPLAIN_STYLE="clean"
+# Persona visual skin: "auto" (adapts to active avatar/persona: Mao->witch, Hiyori->chalk,
+# Haru->ink, Rice->celestial), or explicit: witch, chalk, ink, celestial, neon, minimal.
+EXPLAIN_SKIN="auto"
+# Auto-clear floating explanation shapes after N milliseconds when sequence ends (0 = keep until cleared).
+EXPLAIN_END_TTL_MS=5000
 
 # ── Accessibility: Type-to-Talk Keybind (for non-speaking / quiet use) ──────
 # Enable a global keybind in `t3-chan-ptt` that opens a quick typing prompt (`t3-chan type`).

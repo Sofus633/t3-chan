@@ -57,6 +57,8 @@ PTT_KEYNAME="BTN_SIDE (Thumb Back)"
 T3_PROJECT="$HOME"
 T3_PROVIDER=""
 T3_MODEL=""
+T3_REASONING_OPTION=""
+T3_REASONING_VALUE=""
 VOICE_HINT=1
 WHISPER_DIR="$DATA_DIR/whisper.cpp"
 WHISPER_CLI=""
@@ -80,12 +82,15 @@ AVATAR_ENABLED=1
 AVATAR_AUTO_HIDE=1
 AVATAR_HIDE_DELAY=4
 BUBBLE_ENABLED=1
-BUSY_DEFAULT_SUBAGENT=0
+BUSY_DEFAULT_SUBAGENT=1
 CONTROL_ENABLED=1
 T3_CHAN_VISION_BACKEND="auto"
 T3_CHAN_VISION_URL=""
 T3_CHAN_VISION_MODEL=""
 CONTROL_MAX_STEPS=15
+EXPLAIN_STYLE="clean"
+EXPLAIN_SKIN="auto"
+EXPLAIN_END_TTL_MS=5000
 TYPE_INPUT_ENABLED=1
 TYPE_KEYCODE=0
 TYPE_MODIFIERS=""
@@ -305,6 +310,16 @@ EOF
         [[ -n ${ack//[[:space:]]/} ]] || exit 0
         speak "$ack" --no-auto-hide --thinking-after --no-motion
     ) </dev/null >/dev/null 2>&1 6>&- 8>&- 9>&- &
+}
+
+append_model_args() {
+    model_args=()
+    if [[ -n ${T3_PROVIDER:-} && -n ${T3_MODEL:-} ]]; then
+        model_args=(--provider "$T3_PROVIDER" --model "$T3_MODEL")
+        if [[ -n ${T3_REASONING_OPTION:-} && -n ${T3_REASONING_VALUE:-} ]]; then
+            model_args+=(--option "${T3_REASONING_OPTION}=${T3_REASONING_VALUE}")
+        fi
+    fi
 }
 
 get_current_thread() {
@@ -527,6 +542,34 @@ if m:
     print(m.group(1).strip())
     sys.exit(0)
 
+clear_draw_pattern = re.compile(
+    r"^(?:"
+    + lead_en + r"(?:clear\s+(?:the\s+)?(?:screen|drawings?|shapes?|overlay)|erase\s+(?:the\s+)?(?:screen|drawings?|shapes?))"
+    r"|"
+    + lead_fr + r"(?:efface(?:r|z)?\s+(?:le\s+dessin|les\s+dessins|l'[ée]cran|les\s+formes))"
+    r")[\s,.:;!?-]*(.*)$",
+    re.IGNORECASE,
+)
+m = clear_draw_pattern.match(text)
+if m:
+    print("CLEAR_DRAW")
+    print(m.group(1).strip())
+    sys.exit(0)
+
+explain_pattern = re.compile(
+    r"^(?:"
+    + lead_en + r"(?:(?:use|enter|start|in|with)\s+)?(?:explanation\s+mode|explain\s+mode|explain\s+on\s+(?:the\s+)?screen)"
+    r"|"
+    + lead_fr + r"(?:(?:utilise|passe\s+en|d[ée]marre\s+le|en|avec\s+le)\s+)?(?:mode\s+explication|explique(?:r|z)?\s+sur\s+l'[ée]cran)"
+    r")[\s,.:;!?-]*(.*)$",
+    re.IGNORECASE,
+)
+m = explain_pattern.match(text)
+if m:
+    print("EXPLAIN")
+    print(m.group(1).strip())
+    sys.exit(0)
+
 control_pattern = re.compile(
     r"^(?:"
     + lead_en +
@@ -563,9 +606,9 @@ if m:
 
 queue_pattern = re.compile(
     r"^(?:"
-    + lead_en + r"(?:queue(?:\s+(?:this|it))?|stack(?:\s+(?:this|it))?|in\s+this\s+thread)"
+    + lead_en + r"(?:queue(?:\s+(?:this|it))?|stack(?:\s+(?:this|it))?)"
     r"|"
-    + lead_fr + r"(?:en\s+file|dans\s+ce\s+fil)"
+    + lead_fr + r"(?:en\s+file)"
     r")[\s,.:;!?-]*(.*)$",
     re.IGNORECASE,
 )
@@ -624,7 +667,7 @@ try:
         tid = data.get("threadId") or (data.get("thread") or {}).get("threadId") or ""
         reply = walk_for_reply(data)
 except Exception:
-    m = re.search(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", raw)
+    m = re.search(r"(?:mcp:)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", raw)
     if m:
         tid = m.group(0)
 
@@ -654,6 +697,37 @@ EOF
 thread_exists() {
     local tid="$1"
     [[ -n $tid ]] || return 1
+    local out rc=0
+    out=$("$T3_BIN" thread show "$tid" --messages 1 --json 2>&1) || rc=$?
+    python3 - "$out" "$rc" <<'EOF'
+import json, sys
+raw, rc = sys.argv[1].strip(), int(sys.argv[2])
+try:
+    d = json.loads(raw)
+    t = d.get("thread") or {}
+    if t.get("threadId"):
+        sys.exit(1 if t.get("archived") else 0)
+    if d.get("error"):
+        low = str(d.get("error")).lower()
+        if any(k in low for k in ("not found", "no longer available", "archived", "deleted")):
+            sys.exit(1)
+        sys.exit(2)
+except Exception:
+    pass
+low = raw.lower()
+if any(k in low for k in ("no longer available", "not found", "does not exist")):
+    sys.exit(1)
+# Server unreachable / 5xx / transient error: keep current_thread intact
+sys.exit(2 if rc != 0 else 1)
+EOF
+}
+
+thread_is_busy() {
+    local tid="$1"
+    [[ -n $tid ]] || return 1
+    if ! flock -n "$MAIN_TURN_LOCK" true 2>/dev/null; then
+        return 0
+    fi
     local out
     out=$("$T3_BIN" thread show "$tid" --messages 1 --json 2>/dev/null || true)
     python3 - "$out" <<'EOF'
@@ -661,7 +735,8 @@ import json, sys
 try:
     d = json.loads(sys.argv[1])
     t = d.get("thread") or {}
-    if t.get("threadId") and not t.get("archived"):
+    st = (t.get("status") or "").lower()
+    if t.get("activeRunId") or st in ("running", "starting", "preparing", "queued", "waiting"):
         sys.exit(0)
 except Exception:
     pass
@@ -669,25 +744,129 @@ sys.exit(1)
 EOF
 }
 
-thread_is_busy() {
+wait_for_thread_reply() {
     local tid="$1"
-    if ! flock -n "$MAIN_TURN_LOCK" true 2>/dev/null; then
+    local max_secs="${2:-1800}"
+    local start_ts err_streak=0
+    start_ts=$(date +%s)
+    while true; do
+        local out="" rc=0
+        out=$("$T3_BIN" thread show "$tid" --messages 6 --json 2>/dev/null) || rc=$?
+        if [[ $rc -ne 0 || -z ${out//[[:space:]]/} ]]; then
+            err_streak=$((err_streak + 1))
+            if (( err_streak >= 10 )); then
+                return 1
+            fi
+            sleep 0.5
+            continue
+        fi
+        err_streak=0
+        local now elapsed status_out state
+        now=$(date +%s)
+        elapsed=$((now - start_ts))
+        status_out=$(python3 - "$out" "$elapsed" <<'EOF'
+import json, sys
+raw, elapsed = sys.argv[1], int(sys.argv[2])
+try:
+    d = json.loads(raw)
+except Exception:
+    print("WAIT")
+    sys.exit(0)
+t = d.get("thread") or {}
+st = (t.get("status") or "").lower()
+active = t.get("activeRunId")
+run_count = int(t.get("runCount") or 0)
+pending = int(t.get("pendingRequestCount") or 0)
+msgs = d.get("messages") or []
+reply = ""
+for m in reversed(msgs):
+    if isinstance(m, dict) and m.get("role") == "assistant" and isinstance(m.get("text"), str) and m["text"].strip():
+        reply = m["text"].strip()
+        break
+if st in ("failed", "cancelled", "interrupted"):
+    print("FAIL")
+    sys.exit(0)
+if pending > 0 and not active:
+    print("DONE")
+    print(reply)
+    sys.exit(0)
+if active or st in ("running", "starting", "preparing", "queued", "waiting"):
+    print("WAIT")
+    sys.exit(0)
+if st == "idle" and run_count == 0 and elapsed < 10:
+    print("WAIT")
+    sys.exit(0)
+print("DONE")
+print(reply)
+EOF
+)
+        state=$(printf '%s\n' "$status_out" | head -n 1)
+        if [[ $state == "DONE" ]]; then
+            printf '%s' "$status_out" | sed '1d'
+            return 0
+        elif [[ $state == "FAIL" ]]; then
+            return 1
+        fi
+        if (( elapsed >= max_secs )); then
+            return 1
+        fi
+        sleep 0.5
+    done
+}
+
+# Run a task immediately in parallel when the main thread is busy (never queues behind
+# an active turn; `t3 thread send` only queues on busy threads). Preserves current_thread
+# so future voice messages return to the main session as soon as it is free.
+run_parallel_task() {
+    local task="$1"
+    local main_tid="${2:-}"
+    if [[ -z $T3_BIN ]]; then
+        log "ERROR: t3 CLI not found"
+        notify "Error: t3 CLI not found"
+        return 1
+    fi
+    if [[ -z ${task//[[:space:]]/} ]]; then
+        speak "Tell me what you want to run in parallel."
         return 0
     fi
-    [[ -n $tid ]] || return 1
-    local out
-    out=$("$T3_BIN" thread show "$tid" --messages 1 --json 2>/dev/null || true)
-    python3 - "$out" <<'EOF'
-import json, sys
-try:
-    d = json.loads(sys.argv[1])
-    st = ((d.get("thread") or {}).get("status") or "").lower()
-    if st in ("running", "starting", "preparing", "queued", "waiting"):
-        sys.exit(0)
-except Exception:
-    pass
-sys.exit(1)
-EOF
+
+    local ctx_note=""
+    if [[ -n $main_tid ]]; then
+        ctx_note=" Main voice session $main_tid is currently busy; if you need conversation context, read it with t3_thread_read."
+    fi
+    local payload="[Parallel voice task: run this immediately in parallel—never wait for or queue behind the busy main thread.${ctx_note} Always start with a short one-sentence summary first, then brief details if needed, concise and natural for text-to-speech. Keep the active voice session unchanged by default (do not run \`t3-chan set\`); ONLY if this request clearly starts a separate ongoing session/topic that future voice messages should go to, switch active voice routing with \`t3-chan set <your_thread_id>\`.]"$'\n'"$task"
+
+    log "main thread ${main_tid:-none} busy -> running parallel task (no queue): $task"
+    notify "Running parallel task"
+    bubble_send "USER [Parallel] $task" </dev/null >/dev/null 2>&1 6>&- 8>&- 9>&- &
+    speak_ack "subagent" "$task"
+    if [[ ${TTS_ACK_ENABLED:-1} -ne 1 ]]; then
+        avatar_react_think </dev/null >/dev/null 2>&1 6>&- 8>&- 9>&- &
+    fi
+
+    [[ -r $CONFIG_FILE ]] && source "$CONFIG_FILE"
+    append_model_args
+
+    local out="" reply="" ptid="" rc=0
+    out=$(printf '%s' "$payload" | "$T3_BIN" thread start "$T3_PROJECT" "${model_args[@]}" --generate-title --wait --json - 2>>"$LOG") || rc=$?
+    if [[ $rc -ne 0 ]]; then
+        log "parallel task exited with status $rc; skipping stale reply"
+        avatar_schedule_hide
+        return $rc
+    fi
+    ptid=$(extract_t3_result "$out" | head -n 1)
+    reply=$(extract_t3_result "$out" | sed '1,/^---REPLY---$/d')
+    if [[ -z ${reply//[[:space:]]/} && -n $ptid ]]; then
+        reply=$(fetch_latest_assistant_reply "$ptid")
+    fi
+    log "parallel task reply (${#reply} chars) in ${ptid:-?}"
+    if [[ -n ${reply//[[:space:]]/} ]]; then
+        ack_history_append "assistant" "$reply"
+        speak "$reply"
+    else
+        avatar_schedule_hide
+    fi
+    return 0
 }
 
 run_subagent() {
@@ -704,20 +883,40 @@ run_subagent() {
 
     local tid
     tid=$(get_current_thread)
-    if [[ -n $tid ]] && ! thread_exists "$tid"; then
-        clear_current_thread
-        tid=""
+    if [[ -n $tid ]]; then
+        local exists_rc=0
+        thread_exists "$tid" || exists_rc=$?
+        if [[ $exists_rc -eq 1 ]]; then
+            clear_current_thread
+            tid=""
+        elif [[ $exists_rc -eq 2 ]]; then
+            log "T3 server unreachable while checking thread $tid; keeping stored thread"
+            notify "Could not reach T3 Code server"
+            avatar_schedule_hide
+            return 1
+        fi
     fi
 
-    local payload="[Sub-agent request: delegate this to a nested sub-agent inside this chat so no new top-level T3 chat is created. Start with a short one-sentence summary. If multiple sub-agents finish together, merge their findings into one combined summary response instead of separate replies.]"$'\n'"$task"
-
     if [[ -n $tid ]]; then
-        log "sending nested sub-agent request to active thread $tid: $task"
-        notify "Sub-agent sent to current chat"
+        # Never queue behind a busy turn: run immediately in parallel instead.
+        if thread_is_busy "$tid"; then
+            run_parallel_task "$task" "$tid"
+            return $?
+        fi
+        local payload="[Sub-agent request: run this in a nested sub-agent inside this same session (do not create a new top-level session unless it truly warrants an isolated new session). Start with a short one-sentence summary. If multiple sub-agents finish together, merge their findings into one combined summary response instead of separate replies.]"$'\n'"$task"
+        log "sending nested sub-agent request to free active thread $tid: $task"
+        notify "Sub-agent sent to current session"
         bubble_send "USER [Sub-agent] $task" </dev/null >/dev/null 2>&1 6>&- 8>&- 9>&- &
         speak_ack "subagent" "$task"
+        exec 6>"$MAIN_TURN_LOCK"
+        if ! flock -n 6; then
+            exec 6>&-
+            run_parallel_task "$task" "$tid"
+            return $?
+        fi
         local out="" reply="" rc=0
         out=$(printf '%s' "$payload" | "$T3_BIN" thread send "$tid" --wait --json - 2>>"$LOG") || rc=$?
+        exec 6>&-
         if [[ $rc -ne 0 ]]; then
             log "sub-agent send exited with status $rc; skipping stale reply"
             avatar_schedule_hide
@@ -737,7 +936,8 @@ run_subagent() {
         return 0
     fi
 
-    send_to_t3 "$payload" 0
+    local payload="[Sub-agent request: run this in a nested sub-agent inside this same session. Start with a short one-sentence summary. If multiple sub-agents finish together, merge their findings into one combined summary response instead of separate replies.]"$'\n'"$task"
+    send_to_t3 "$payload" 0 1
 }
 
 run_control_goal() {
@@ -799,6 +999,8 @@ EOF
 send_to_t3() {
     local transcript="$1"
     local force_new="${2:-0}"
+    local skip_busy_check="${3:-0}"
+    [[ -r $CONFIG_FILE ]] && source "$CONFIG_FILE"
 
     local cmd_type rest
     {
@@ -815,6 +1017,24 @@ send_to_t3() {
         notify "Stopped desktop control"
         speak "Stopped desktop control."
         return 0
+    fi
+
+    if [[ $cmd_type == "CLEAR_DRAW" ]]; then
+        log "voice command CLEAR_DRAW received"
+        if [[ -x $CONTROL_BIN ]]; then
+            T3_CHAN_DATA_DIR="$DATA_DIR" "$CONTROL_BIN" explain clear >/dev/null 2>&1 || true
+        fi
+        notify "Cleared screen drawings"
+        speak "Cleared the drawings."
+        return 0
+    fi
+
+    if [[ $cmd_type == "EXPLAIN" ]]; then
+        if [[ -z ${rest//[[:space:]]/} ]]; then
+            speak "Tell me what you want me to explain on screen."
+            return 0
+        fi
+        transcript="[Explanation mode: explain this step by step by running \`t3-chan explain --json '<json>'\` with a synchronized sequence of spoken steps and ONLY detached floating basic shapes (line, polyline, freehand, arrow, double_arrow, curved_arrow, elbow_arrow, circle, ellipse, rect, box, target, crosshair — never text pills, cards, fills, or UI panels). After \`t3-chan explain\` finishes, keep your final text reply empty or 2-3 words so it is not spoken twice.]"$'\n'"$rest"
     fi
 
     if [[ $cmd_type == "CONTROL" ]]; then
@@ -852,18 +1072,19 @@ send_to_t3() {
     local tid=""
     if [[ $force_new -eq 0 ]]; then
         tid=$(get_current_thread)
-        if [[ -n $tid ]] && ! thread_exists "$tid"; then
-            log "stored thread $tid no longer active; will start a new one"
-            clear_current_thread
-            tid=""
-        fi
-    fi
-
-    if [[ $cmd_type != "QUEUE" && $force_new -eq 0 && ${BUSY_DEFAULT_SUBAGENT:-0} -eq 1 ]]; then
-        if thread_is_busy "$tid"; then
-            log "main thread busy -> routing automatically to parallel sub-agent"
-            run_subagent "$transcript"
-            return $?
+        if [[ -n $tid ]]; then
+            local exists_rc=0
+            thread_exists "$tid" || exists_rc=$?
+            if [[ $exists_rc -eq 1 ]]; then
+                log "stored thread $tid no longer active; will start a new one"
+                clear_current_thread
+                tid=""
+            elif [[ $exists_rc -eq 2 ]]; then
+                log "T3 server unreachable while checking thread $tid; keeping stored thread"
+                notify "Could not reach T3 Code server"
+                avatar_schedule_hide
+                return 1
+            fi
         fi
     fi
 
@@ -873,9 +1094,19 @@ send_to_t3() {
         flock 8
         if [[ $force_new -eq 0 ]]; then
             tid=$(get_current_thread)
-            if [[ -n $tid ]] && ! thread_exists "$tid"; then
-                clear_current_thread
-                tid=""
+            if [[ -n $tid ]]; then
+                local exists_rc=0
+                thread_exists "$tid" || exists_rc=$?
+                if [[ $exists_rc -eq 1 ]]; then
+                    clear_current_thread
+                    tid=""
+                elif [[ $exists_rc -eq 2 ]]; then
+                    exec 8>&-
+                    log "T3 server unreachable while checking thread $tid; keeping stored thread"
+                    notify "Could not reach T3 Code server"
+                    avatar_schedule_hide
+                    return 1
+                fi
             fi
         fi
         if [[ -n $tid ]]; then
@@ -883,15 +1114,29 @@ send_to_t3() {
         fi
     fi
 
+    # Never queue behind a busy main thread: run immediately in parallel (unless user explicitly said "queue").
+    if [[ -n $tid && $cmd_type != "QUEUE" && $force_new -eq 0 && $skip_busy_check -eq 0 && ${BUSY_DEFAULT_SUBAGENT:-1} -eq 1 ]]; then
+        if thread_is_busy "$tid"; then
+            run_parallel_task "$transcript" "$tid"
+            return $?
+        fi
+    fi
+
     if [[ -n $tid ]]; then
-        log "sending to existing thread $tid: $transcript"
+        log "sending to free main thread $tid: $transcript"
         notify "Message sent to T3"
         speak_ack "main" "$transcript"
         if [[ ${TTS_ACK_ENABLED:-1} -ne 1 ]]; then
             avatar_react_think </dev/null >/dev/null 2>&1 6>&- 8>&- 9>&- &
         fi
         exec 6>"$MAIN_TURN_LOCK"
-        flock -n 6 || true
+        if ! flock -n 6; then
+            exec 6>&-
+            if [[ $cmd_type != "QUEUE" && $skip_busy_check -eq 0 && ${BUSY_DEFAULT_SUBAGENT:-1} -eq 1 ]]; then
+                run_parallel_task "$transcript" "$tid"
+                return $?
+            fi
+        fi
         local rc=0
         out=$(printf '%s' "$transcript" | "$T3_BIN" thread send "$tid" --wait --json - 2>>"$LOG") || rc=$?
         exec 6>&-
@@ -907,7 +1152,7 @@ send_to_t3() {
     else
         local payload="$transcript"
         if [[ ${VOICE_HINT:-1} -eq 1 ]]; then
-            payload+=$'\n\n[Voice mode: always start with a short one-sentence summary first, then brief details if needed. Keep your reply concise and natural for text-to-speech. When asked for a sub-agent, use a nested sub-agent inside this chat—never open a new top-level thread unless explicitly asked for a new session—and if multiple sub-agents finish, merge them into one combined response instead of multiple short replies. If the user asks to open a new T3 session/conversation, launch it with t3_thread_launch and run `t3-chan set <new_thread_id>` so future voice messages go there. If the user asks to change the TTS voice, run `t3-chan voice list` and `t3-chan voice set <name>`. If the user asks about the on-screen anime character, use `t3-chan avatar` (show, hide, model <name>, auto-hide, always-on). For low-latency mouse, keyboard, and screen vision desktop control, use `t3-chan control` (move, click, drag, scroll, type, key, screenshot, run, stop, status).]'
+            payload+=$'\n\n[Voice mode: always start with a short one-sentence summary first, then brief details if needed. Keep your reply concise and natural for text-to-speech. Session & sub-agent routing: (1) Stay in this same session by default—never create a new top-level session for every question. (2) When the main thread is free, handle the request directly in the main thread instead of spawning a sub-agent. (3) When work needs to run in parallel or when asked for a sub-agent, default to running a nested sub-agent inside this same session (never queue tasks behind each other); if multiple sub-agents finish together, merge their results into one combined response. (4) Decide whether a request genuinely warrants a separate top-level session—only open a new session (via t3_thread_launch followed by `t3-chan set <new_thread_id>`) when the user asks for a new session or the request is clearly an independent, unrelated topic/project that needs its own isolated conversation. If the user asks to change the talking model, they can right-click the on-screen explanation and choose Talk model (or run `t3-chan model list` / `t3-chan model set`). If the user asks to change the TTS voice, run `t3-chan voice list` and `t3-chan voice set <name>`. If the user asks about the on-screen anime character, use `t3-chan avatar` (show, hide, model <name>, auto-hide, always-on). For low-latency mouse, keyboard, and screen vision desktop control, use `t3-chan control` (move, click, drag, scroll, type, key, screenshot, run, stop, status). For Explanation Mode (synchronized spoken steps + organic tracing detached floating shapes & handwriting on screen), run `t3-chan explain --json \'{"skin":"auto","steps":[{"say":"...","draw":[...]}]}\'` using ONLY basic floating shapes and single-line floating handwriting (line, polyline, freehand, arrow, double_arrow, curved_arrow, elbow_arrow, circle, ellipse, rect, box, target, crosshair, write, handwrite—no UI panels, cards, fills, or text pills; skins auto-adapt to your persona/avatar: witch for Mao, chalk for Hiyori, ink for Haru, celestial for Rice, neon, minimal), keep your final text reply empty or 2-3 words afterwards so it is not spoken twice, and use `t3-chan explain clear` to clear.]'
         fi
         log "starting new thread in $T3_PROJECT: $transcript"
         notify "Message sent to T3"
@@ -915,15 +1160,13 @@ send_to_t3() {
         if [[ ${TTS_ACK_ENABLED:-1} -ne 1 ]]; then
             avatar_react_think </dev/null >/dev/null 2>&1 6>&- 8>&- 9>&- &
         fi
-        local model_args=()
-        if [[ -n ${T3_PROVIDER:-} && -n ${T3_MODEL:-} ]]; then
-            model_args=(--provider "$T3_PROVIDER" --model "$T3_MODEL")
-        fi
+        append_model_args
         exec 6>"$MAIN_TURN_LOCK"
         flock -n 6 || true
         local rc=0
-        out=$(printf '%s' "$payload" | "$T3_BIN" thread start "$T3_PROJECT" "${model_args[@]}" --generate-title --wait --json - 2>>"$LOG") || rc=$?
-        exec 6>&-
+        # Start without --wait so we save current_thread and release THREAD_INIT_LOCK immediately
+        # (~150ms) instead of blocking subsequent voice messages for the entire first turn.
+        out=$(printf '%s' "$payload" | "$T3_BIN" thread start "$T3_PROJECT" "${model_args[@]}" --generate-title --json - 2>>"$LOG") || rc=$?
         new_tid=$(extract_t3_result "$out" | head -n 1)
         reply=$(extract_t3_result "$out" | sed '1,/^---REPLY---$/d')
         if [[ $rc -eq 0 && -n $new_tid ]]; then
@@ -931,9 +1174,18 @@ send_to_t3() {
             tid="$new_tid"
             exec 8>&-
             if [[ -z ${reply//[[:space:]]/} ]]; then
-                reply=$(fetch_latest_assistant_reply "$tid")
+                local wait_rc=0
+                reply=$(wait_for_thread_reply "$tid") || wait_rc=$?
+                if [[ $wait_rc -ne 0 ]]; then
+                    exec 6>&-
+                    log "initial turn on $tid ended with status $wait_rc; skipping stale reply"
+                    avatar_schedule_hide
+                    return $wait_rc
+                fi
             fi
+            exec 6>&-
         else
+            exec 6>&-
             exec 8>&-
             log "ERROR: failed to create thread (rc=$rc). Output: $out"
             notify "Failed to start T3 thread (see log)"
@@ -1700,8 +1952,10 @@ Usage:
   t3-chan status                 Show current voice thread and daemon status
   t3-chan say <text...>          Speak text using local Kokoro TTS
   t3-chan voice [list|set|preview|pick]
+  t3-chan model [list|set <provider> [model]]
   t3-chan avatar [show|hide|toggle|animate|expr|model|auto-hide|always-on|on|off|bubble|status]
-  t3-chan control <cmd...>       Pilot low-latency mouse/keyboard/draw/vision control (status|move|click|drag|scroll|type|key|draw|screenshot|run|stop|benchmark)
+  t3-chan control <cmd...>       Pilot low-latency mouse/keyboard/draw/vision control (status|move|click|drag|scroll|type|key|draw|explain|screenshot|run|stop|benchmark)
+  t3-chan explain <args...>      Explanation Mode: synchronized spoken + detached basic shapes sequence (--json|--file|--stdin|clear|<topic>)
   t3-chan stop-tts               Stop any active TTS playback
   t3-chan probe [--type]         Interactively pick a PTT button (or --type for Type-to-Talk keybind)
   t3-chan --version              Print version
@@ -1782,6 +2036,12 @@ case "${1:-status}" in
         shift
         manage_voice "$@"
         ;;
+    model|models)
+        shift
+        [[ $# -gt 0 ]] || set -- list
+        T3_CHAN_DATA_DIR="$DATA_DIR" T3_CHAN_CONFIG="$CONFIG_FILE" \
+            exec "$CONTROL_BIN" model "$@"
+        ;;
     avatar)
         shift
         manage_avatar "$@"
@@ -1792,6 +2052,19 @@ case "${1:-status}" in
         T3_CHAN_VISION_URL="${T3_CHAN_VISION_URL:-}" \
         T3_CHAN_VISION_MODEL="${T3_CHAN_VISION_MODEL:-}" \
             exec "$CONTROL_BIN" "$@"
+        ;;
+    explain)
+        shift
+        T3_CHAN_DATA_DIR="$DATA_DIR" \
+        T3_CHAN_CONFIG="$CONFIG_FILE" \
+        T3_CHAN_BUBBLE_SOCK="$BUBBLE_SOCK" \
+        T3_CHAN_VISION_URL="${T3_CHAN_VISION_URL:-}" \
+        T3_CHAN_VISION_MODEL="${T3_CHAN_VISION_MODEL:-}" \
+        EXPLAIN_STYLE="${EXPLAIN_STYLE:-clean}" \
+        EXPLAIN_SKIN="${EXPLAIN_SKIN:-auto}" \
+        EXPLAIN_END_TTL_MS="${EXPLAIN_END_TTL_MS:-5000}" \
+        PERSONA_NAME="${PERSONA_NAME:-T3-chan}" \
+            exec "$CONTROL_BIN" explain "$@"
         ;;
     stop-tts)
         stop_tts

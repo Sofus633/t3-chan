@@ -105,8 +105,179 @@ import re, sys
 script = open(sys.argv[1]).read()
 assert not re.search(r"/home/[a-zA-Z0-9._-]+/", script), "Hardcoded /home/<user>/ found in bin/t3-chan!"
 assert "/mnt/" not in script, "Hardcoded /mnt/ path found in bin/t3-chan!"
+assert "BUSY_DEFAULT_SUBAGENT=1" in script, "BUSY_DEFAULT_SUBAGENT should default to 1"
 EOF
 ok "unit assertions on bin/t3-chan"
+
+# 7b. End-to-end routing tests with isolated mock t3 CLI (no live server / TTS)
+ROUTING_TMP="$(mktemp -d)"
+cat >"$ROUTING_TMP/mock-t3" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+LOG_FILE="${MOCK_T3_LOG:?}"
+STATE_FILE="${MOCK_T3_STATE:?}"
+sub1="${1:-}"; sub2="${2:-}"
+shift 2 || true
+printf 'CMD: %s %s %s\n' "$sub1" "$sub2" "$*" >>"$LOG_FILE"
+if [[ $sub1 == "thread" && $sub2 == "show" ]]; then
+    tid="${1:-}"
+    mode=$(cat "$STATE_FILE" 2>/dev/null || echo "idle")
+    if [[ $mode == "unreachable" ]]; then
+        echo "Could not reach the T3 Code server at http://127.0.0.1:3773. HTTP 503." >&2
+        exit 1
+    elif [[ $mode == "missing" ]]; then
+        echo "Thread $tid is no longer available." >&2
+        exit 1
+    elif [[ $mode == "busy" ]]; then
+        printf '{"thread":{"threadId":"%s","status":"running","activeRunId":"run:1","runCount":1,"archived":false},"messages":[]}\n' "$tid"
+    else
+        printf '{"thread":{"threadId":"%s","status":"completed","activeRunId":null,"runCount":1,"archived":false},"messages":[{"role":"assistant","text":"Mock reply"}]}\n' "$tid"
+    fi
+elif [[ $sub1 == "thread" && $sub2 == "send" ]]; then
+    tid="${1:-}"
+    payload=$(cat)
+    printf 'SEND_PAYLOAD[%s]: %s\n' "$tid" "$(printf '%s' "$payload" | tr '\n' ' ')" >>"$LOG_FILE"
+    printf '{"threadId":"%s","reply":"Sent to %s"}\n' "$tid" "$tid"
+elif [[ $sub1 == "thread" && $sub2 == "start" ]]; then
+    payload=$(cat)
+    new_id="${MOCK_T3_NEW_ID:-mcp:11111111-2222-3333-4444-555555555555}"
+    printf 'START_PAYLOAD: %s\n' "$(printf '%s' "$payload" | tr '\n' ' ')" >>"$LOG_FILE"
+    printf '{"threadId":"%s"}\n' "$new_id"
+fi
+MOCK
+chmod +x "$ROUTING_TMP/mock-t3"
+cat >"$ROUTING_TMP/config" <<'CFG'
+TTS_ENABLED=0
+TTS_ACK_ENABLED=0
+AVATAR_ENABLED=0
+BUBBLE_ENABLED=0
+BUSY_DEFAULT_SUBAGENT=1
+VOICE_HINT=1
+CFG
+
+run_mock_chan() {
+    XDG_CONFIG_HOME="$ROUTING_TMP/cfg" \
+    XDG_STATE_HOME="$ROUTING_TMP/state" \
+    XDG_RUNTIME_DIR="$ROUTING_TMP/run" \
+    T3_CHAN_CONFIG="$ROUTING_TMP/config" \
+    T3CODE_CLI_PATH="$ROUTING_TMP/mock-t3" \
+    MOCK_T3_LOG="$ROUTING_TMP/t3.log" \
+    MOCK_T3_STATE="$ROUTING_TMP/t3.state" \
+    "$REPO_DIR/bin/t3-chan" "$@" >/dev/null 2>&1
+}
+
+# Case A: First message starts a thread (without --wait), saves current_thread, injects updated voice hint
+echo "idle" >"$ROUTING_TMP/t3.state"
+MOCK_T3_NEW_ID="mcp:aaaaaaaa-1111-2222-3333-444444444444" run_mock_chan send "Hello there"
+CUR_TID=$(cat "$ROUTING_TMP/state/t3-chan/current_thread" 2>/dev/null || true)
+if [[ $CUR_TID == "mcp:aaaaaaaa-1111-2222-3333-444444444444" ]] \
+   && grep -q "When the main thread is free, handle the request directly in the main thread" "$ROUTING_TMP/t3.log" \
+   && ! grep -q "thread start .*--wait" "$ROUTING_TMP/t3.log"; then
+    ok "routing: initial session starts non-blocking and saves current_thread"
+else
+    fail "routing: initial session start failed (tid=$CUR_TID)"
+fi
+
+# Case B: Main thread free -> goes directly to main thread (no subagent wrapper, no new thread)
+: >"$ROUTING_TMP/t3.log"
+echo "idle" >"$ROUTING_TMP/t3.state"
+run_mock_chan send "Follow up question"
+if grep -q "SEND_PAYLOAD\[mcp:aaaaaaaa-1111-2222-3333-444444444444\]: Follow up question$" "$ROUTING_TMP/t3.log" \
+   && ! grep -q "CMD: thread start" "$ROUTING_TMP/t3.log"; then
+    ok "routing: free main thread handles message directly in same session"
+else
+    fail "routing: free main thread did not route directly"
+fi
+
+# Case C: Main thread busy -> runs immediately in parallel (never queues via thread send, keeps current_thread)
+: >"$ROUTING_TMP/t3.log"
+echo "busy" >"$ROUTING_TMP/t3.state"
+MOCK_T3_NEW_ID="mcp:bbbbbbbb-1111-2222-3333-444444444444" run_mock_chan send "Do this while busy"
+CUR_TID=$(cat "$ROUTING_TMP/state/t3-chan/current_thread" 2>/dev/null || true)
+if grep -q "CMD: thread start" "$ROUTING_TMP/t3.log" \
+   && grep -q "Parallel voice task:" "$ROUTING_TMP/t3.log" \
+   && ! grep -q "CMD: thread send" "$ROUTING_TMP/t3.log" \
+   && [[ $CUR_TID == "mcp:aaaaaaaa-1111-2222-3333-444444444444" ]]; then
+    ok "routing: busy main thread runs parallel task without queuing and preserves current_thread"
+else
+    fail "routing: busy main thread queued or overwrote current_thread (tid=$CUR_TID)"
+fi
+
+# Case D: Transient T3 server error (503) -> keeps current_thread intact (does not start new session)
+: >"$ROUTING_TMP/t3.log"
+echo "unreachable" >"$ROUTING_TMP/t3.state"
+run_mock_chan send "Are you there" || true
+CUR_TID=$(cat "$ROUTING_TMP/state/t3-chan/current_thread" 2>/dev/null || true)
+if [[ $CUR_TID == "mcp:aaaaaaaa-1111-2222-3333-444444444444" ]] && ! grep -q "CMD: thread start" "$ROUTING_TMP/t3.log"; then
+    ok "routing: transient server error preserves current_thread without creating a new session"
+else
+    fail "routing: transient server error wiped current_thread or created a new session"
+fi
+
+# Case E: Explicit sub-agent when free -> nested sub-agent in SAME session; when busy -> parallel (no queue)
+: >"$ROUTING_TMP/t3.log"
+echo "idle" >"$ROUTING_TMP/t3.state"
+run_mock_chan send "sub-agent audit tests"
+if grep -q "SEND_PAYLOAD\[mcp:aaaaaaaa-1111-2222-3333-444444444444\]: \[Sub-agent request:" "$ROUTING_TMP/t3.log" \
+   && ! grep -q "CMD: thread start" "$ROUTING_TMP/t3.log"; then
+    ok "routing: explicit sub-agent on free thread runs nested in same session"
+else
+    fail "routing: explicit sub-agent on free thread failed"
+fi
+
+: >"$ROUTING_TMP/t3.log"
+echo "busy" >"$ROUTING_TMP/t3.state"
+MOCK_T3_NEW_ID="mcp:cccccccc-1111-2222-3333-444444444444" run_mock_chan send "sub-agent check logs"
+CUR_TID=$(cat "$ROUTING_TMP/state/t3-chan/current_thread" 2>/dev/null || true)
+if grep -q "CMD: thread start" "$ROUTING_TMP/t3.log" \
+   && ! grep -q "CMD: thread send" "$ROUTING_TMP/t3.log" \
+   && [[ $CUR_TID == "mcp:aaaaaaaa-1111-2222-3333-444444444444" ]]; then
+    ok "routing: explicit sub-agent on busy thread runs in parallel without queuing"
+else
+    fail "routing: explicit sub-agent on busy thread queued or overwrote current_thread"
+fi
+
+# Case F: Explanation mode voice prefix routes with [Explanation mode: ...] wrapper & non-prefix stays normal
+: >"$ROUTING_TMP/t3.log"
+echo "idle" >"$ROUTING_TMP/t3.state"
+run_mock_chan send "explanation mode how auth middleware works"
+if grep -q "SEND_PAYLOAD\[mcp:aaaaaaaa-1111-2222-3333-444444444444\]: \[Explanation mode:" "$ROUTING_TMP/t3.log" \
+   && ! grep -q "CMD: thread start" "$ROUTING_TMP/t3.log"; then
+    ok "routing: explanation mode prefix wraps prompt in active session"
+else
+    fail "routing: explanation mode prefix failed"
+fi
+
+# Case G: parse_voice_command checks for EXPLAIN & CLEAR_DRAW (EN + FR) and non-hijack of normal questions
+python3 - "$REPO_DIR/bin/t3-chan" <<'EOF'
+import subprocess, sys
+
+chan = sys.argv[1]
+def parse(text):
+    res = subprocess.run(
+        ["bash", "-c", f'eval "$(sed -n "/^parse_voice_command()/,/^}}/p" "{chan}")"; parse_voice_command "$1"', "--", text],
+        capture_output=True, text=True, check=True,
+    )
+    lines = res.stdout.splitlines()
+    return (lines[0] if lines else "", "\n".join(lines[1:]))
+
+assert parse("explanation mode show the call graph") == ("EXPLAIN", "show the call graph")
+assert parse("explain on screen how this works") == ("EXPLAIN", "how this works")
+assert parse("mode explication montre le flux") == ("EXPLAIN", "montre le flux")
+assert parse("clear drawings")[0] == "CLEAR_DRAW"
+assert parse("efface le dessin")[0] == "CLEAR_DRAW"
+assert parse("explain closures in javascript")[0] == "KEEP"
+EOF
+ok "parse_voice_command handles EXPLAIN & CLEAR_DRAW without hijacking normal chat"
+
+# Case H: t3-chan explain --dry-run CLI dispatch
+if "$REPO_DIR/bin/t3-chan" explain --dry-run --json '{"steps":[{"say":"Hi","draw":[{"type":"circle","x":500,"y":500,"r":40}]}]}' | grep -q '"steps_run": 1'; then
+    ok "t3-chan explain --dry-run CLI dispatch"
+else
+    fail "t3-chan explain --dry-run CLI dispatch"
+fi
+
+rm -rf "$ROUTING_TMP"
 
 # 8. Strict PII / personal-path leak scan across repository files
 LEAK_HITS=$(grep -rnE '/home/[a-zA-Z0-9._-]+/|/mnt/[a-zA-Z0-9._-]+|[a-zA-Z0-9._%+-]+@(gmail|proton|hotmail|outlook)\.[a-z]+|mcp:[0-9a-f]{8}-[0-9a-f]{4}|ghp_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}' \
