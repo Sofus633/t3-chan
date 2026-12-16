@@ -1,0 +1,25 @@
+--- a/src/LAppDelegate.cpp
++++ b/src/LAppDelegate.cpp
+@@ -73,6 +73,10 @@
+     signal(SIGUSR1, HandleToggleSignal);
+     signal(SIGUSR2, HandleFocusSignal);
+ 
++    // IPC clients (e.g. the speech bubble polling the model position) may close
++    // their socket before reading the reply; writing to it must not kill us.
++    signal(SIGPIPE, SIG_IGN);
++
+     DetectCompositor();
+ 
+     _windowWidth = RenderTargetWidth;
+--- a/src/LAppIPC.cpp
++++ b/src/LAppIPC.cpp
+@@ -251,7 +251,8 @@
+     size_t off = 0;
+     while (off < data.size())
+     {
+-        ssize_t n = write(fd, data.data() + off, data.size() - off);
++        // MSG_NOSIGNAL: a client that disconnected early yields EPIPE instead of SIGPIPE.
++        ssize_t n = send(fd, data.data() + off, data.size() - off, MSG_NOSIGNAL);
+         if (n > 0) { off += (size_t)n; continue; }
+         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+         {

@@ -276,11 +276,20 @@ install_tts() {
     if [[ ! -x "$venv/bin/python" ]]; then
         if command -v uv >/dev/null 2>&1; then
             run uv venv "$venv" --python 3.12
-            run uv pip install --python "$venv/bin/python" kokoro-onnx soundfile numpy
+            run uv pip install --python "$venv/bin/python" kokoro-onnx soundfile numpy pillow
         else
             run python3 -m venv "$venv"
             run "$venv/bin/pip" install --upgrade pip
-            run "$venv/bin/pip" install kokoro-onnx soundfile numpy
+            run "$venv/bin/pip" install kokoro-onnx soundfile numpy pillow
+        fi
+    fi
+    # Explanation Mode renders its drawings with Pillow inside this venv, and a
+    # venv created by an older install may not have it yet.
+    if ! "$venv/bin/python" -c "import PIL" >/dev/null 2>&1; then
+        if command -v uv >/dev/null 2>&1; then
+            run uv pip install --python "$venv/bin/python" pillow
+        else
+            run "$venv/bin/pip" install pillow
         fi
     fi
     if [[ ! -f "$mdir/kokoro-v1.0.onnx" ]]; then
