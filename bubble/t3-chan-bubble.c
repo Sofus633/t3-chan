@@ -117,7 +117,13 @@ static bool query_waifuland_pos(App *app) {
     }
 
     char buf[512];
-    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    ssize_t n;
+    /* Retry on EINTR; on timeout (EAGAIN) give up, but half-close first so
+       Waifuland still sees the request and our disconnect is orderly. */
+    do {
+        n = read(fd, buf, sizeof(buf) - 1);
+    } while (n < 0 && errno == EINTR);
+    shutdown(fd, SHUT_WR);
     close(fd);
     if (n <= 0) return false;
     buf[n] = '\0';
