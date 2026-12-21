@@ -18,6 +18,7 @@ namespace {
 constexpr float kMenuPadX = 6.0f;
 constexpr float kMenuPadY = 6.0f;
 constexpr float kItemHeight = 32.0f;
+constexpr float kHeaderHeight = 24.0f;
 constexpr float kSepHeight = 11.0f;
 constexpr float kItemTextPadLeft = 12.0f;
 constexpr float kItemCheckPadLeft = 26.0f;
@@ -200,12 +201,34 @@ void LAppContextMenu::RebuildItems()
     }
     else
     {
+        std::string lastProvider;
         for (size_t i = 0; i < brains.size(); ++i)
         {
             T3TalkModel choice = brains[i];
             if (choice.current && !choice.label.empty())
             {
                 talkModel.label = "Talk model · " + choice.label;
+            }
+            if (!choice.provider.empty() && choice.provider != lastProvider)
+            {
+                if (!talkModel.children.empty())
+                {
+                    ContextMenuItem sep;
+                    sep.isSeparator = true;
+                    talkModel.children.push_back(sep);
+                }
+                ContextMenuItem hdr;
+                hdr.id = "hdr:" + choice.provider;
+                std::string pLabel = choice.providerLabel.empty() ? choice.provider : choice.providerLabel;
+                for (size_t c = 0; c < pLabel.size(); ++c)
+                {
+                    pLabel[c] = static_cast<char>(toupper(static_cast<unsigned char>(pLabel[c])));
+                }
+                hdr.label = pLabel;
+                hdr.isHeader = true;
+                hdr.enabled = false;
+                talkModel.children.push_back(hdr);
+                lastProvider = choice.provider;
             }
             ContextMenuItem item;
             item.id = "talk:" + choice.key;
@@ -304,6 +327,14 @@ void LAppContextMenu::LayoutPanel(const std::vector<ContextMenuItem>& items,
             totalH += kSepHeight;
             continue;
         }
+        if (item.isHeader)
+        {
+            int tw = MeasureTextWidth(item.label, true);
+            float rowW = kItemTextPadLeft + static_cast<float>(tw) + kItemTextPadRight;
+            if (rowW > maxContentW) maxContentW = rowW;
+            totalH += kHeaderHeight;
+            continue;
+        }
         int tw = MeasureTextWidth(item.label, item.isChecked);
         float rightPad = item.children.empty() ? kItemTextPadRight : kSubmenuArrowPad;
         float rowW = leftPad + static_cast<float>(tw) + rightPad;
@@ -343,7 +374,7 @@ void LAppContextMenu::LayoutPanel(const std::vector<ContextMenuItem>& items,
     float curY = py + kMenuPadY;
     for (size_t i = 0; i < items.size(); ++i)
     {
-        float ih = items[i].isSeparator ? kSepHeight : kItemHeight;
+        float ih = items[i].isSeparator ? kSepHeight : (items[i].isHeader ? kHeaderHeight : kItemHeight);
         outItemRects.push_back({ px + kMenuPadX, curY, itemW, ih });
         curY += ih;
     }
@@ -368,7 +399,7 @@ int LAppContextMenu::HitTestPanel(const Rect& panelRect,
     float contentLy = ly + scrollY;
     for (size_t i = 0; i < itemRects.size(); ++i)
     {
-        if (!items[i].isSeparator && items[i].enabled && itemRects[i].Contains(lx, contentLy))
+        if (!items[i].isSeparator && !items[i].isHeader && items[i].enabled && itemRects[i].Contains(lx, contentLy))
         {
             return static_cast<int>(i);
         }
@@ -706,6 +737,7 @@ void LAppContextMenu::DrawPanel(void* cairoCtx,
     PangoLayout* layout = pango_cairo_create_layout(cr);
     PangoFontDescription* fontNormal = pango_font_description_from_string("Sans 10.5");
     PangoFontDescription* fontBold = pango_font_description_from_string("Sans SemiBold 10.5");
+    PangoFontDescription* fontHeader = pango_font_description_from_string("Sans Bold 8.5");
 
     cairo_save(cr);
     if (scrollable)
@@ -739,6 +771,20 @@ void LAppContextMenu::DrawPanel(void* cairoCtx,
             cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.11);
             cairo_set_line_width(cr, 1.0);
             cairo_stroke(cr);
+            continue;
+        }
+
+        if (item.isHeader)
+        {
+            pango_layout_set_font_description(layout, fontHeader);
+            pango_layout_set_text(layout, item.label.c_str(), -1);
+            int tw = 0, th = 0;
+            pango_layout_get_pixel_size(layout, &tw, &th);
+            double tx = r.x + kItemTextPadLeft;
+            double ty = r.y + (r.h - static_cast<double>(th)) * 0.5 + 1.0;
+            cairo_move_to(cr, tx, ty);
+            cairo_set_source_rgba(cr, 0.68, 0.64, 0.96, 0.88);
+            pango_cairo_show_layout(cr, layout);
             continue;
         }
 
@@ -847,6 +893,7 @@ void LAppContextMenu::DrawPanel(void* cairoCtx,
 
     pango_font_description_free(fontNormal);
     pango_font_description_free(fontBold);
+    pango_font_description_free(fontHeader);
     g_object_unref(layout);
 }
 

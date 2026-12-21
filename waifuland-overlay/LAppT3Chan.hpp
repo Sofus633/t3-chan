@@ -6,6 +6,7 @@
 struct T3TalkModel
 {
     std::string provider;
+    std::string providerLabel;
     std::string model;
     std::string label;
     std::string key;

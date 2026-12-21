@@ -28,8 +28,8 @@
 #define MAX_CMD 8192
 #define TILE_SIZE 20
 #define MAX_GROUPS 32
-#define MAX_MENU_ITEMS 260
-#define MAX_MODELS 256
+#define MAX_MENU_ITEMS 360
+#define MAX_MODELS 320
 #define MENU_MAX_HEIGHT 460
 #define MENU_SCROLLBAR_W 5
 #define MENU_SCROLLBAR_PAD 5
@@ -53,6 +53,7 @@ typedef enum {
     ACT_MODELS_MENU,
     ACT_SET_MODEL,
     ACT_MENU_BACK,
+    ACT_HEADER,
 } MenuAction;
 
 typedef struct {
@@ -145,7 +146,7 @@ typedef struct {
     MenuItem menu_items[MAX_MENU_ITEMS];
     int menu_count;
     int menu_hover;
-    char models_overlay[32768];
+    char models_overlay[65536];
     char current_model_key[128];
     char current_model_label[96];
 
@@ -303,7 +304,7 @@ static void hide_speech_bubbles(App *app) {
 }
 
 static void fetch_models(App *app) {
-    char reply[32768];
+    char reply[65536];
     if (!control_rpc(app, "{\"op\":\"list_models\",\"format\":\"overlay\"}", reply, sizeof(reply))) return;
     json_string_after(reply, "overlay", app->models_overlay, sizeof(app->models_overlay));
     const char *cur = strstr(reply, "\"current\"");
@@ -833,6 +834,26 @@ static void draw_menu_item_row(App *app, cairo_t *cr, int i, double mx, double r
     double iy = (double)it->y;
     double ih = (double)it->h;
 
+    if (it->action == ACT_HEADER) {
+        if (i > app->menu_pinned_count) {
+            cairo_set_line_width(cr, 1.0);
+            cairo_set_source_rgba(cr, 0.580, 0.639, 0.722, 0.16);
+            cairo_move_to(cr, mx + 12, iy - 3.5);
+            cairo_line_to(cr, mx + row_w - 10, iy - 3.5);
+            cairo_stroke(cr);
+        }
+        cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+        cairo_set_font_size(cr, 10.5);
+        cairo_set_source_rgba(cr, 0.680, 0.640, 0.960, 0.88);
+        cairo_text_extents_t ext;
+        cairo_text_extents(cr, it->label, &ext);
+        double tx = mx + 16.0;
+        double ty = iy + (ih - ext.height) * 0.5 - ext.y_bearing + 1.0;
+        cairo_move_to(cr, tx, ty);
+        cairo_show_text(cr, it->label);
+        return;
+    }
+
     /* Subtle divider before first destructive item */
     if (i > 0 && it->destructive && !app->menu_items[i - 1].destructive) {
         cairo_set_line_width(cr, 1.0);
@@ -1140,6 +1161,7 @@ static int menu_item_at(App *app, double px, double py) {
 
     double content_py = py + (double)app->menu_scroll_y;
     for (int i = app->menu_pinned_count; i < app->menu_count; i++) {
+        if (app->menu_items[i].action == ACT_HEADER) continue;
         if (content_py >= app->menu_items[i].y && content_py <= app->menu_items[i].y + app->menu_items[i].h) {
             return i;
         }
@@ -1157,6 +1179,27 @@ static int pill_zone_at(App *app, double px, double py) {
     return 1;
 }
 
+static void format_provider_header(const char *provider, char *out, size_t out_sz) {
+    const char *label = provider;
+    if (strcmp(provider, "antigravity") == 0) label = "ANTIGRAVITY";
+    else if (strcmp(provider, "claudeAgent") == 0) label = "CLAUDE";
+    else if (strcmp(provider, "codex") == 0) label = "CODEX";
+    else if (strcmp(provider, "cursor") == 0) label = "CURSOR";
+    else if (strcmp(provider, "fx") == 0) label = "FX";
+    else if (strcmp(provider, "grok") == 0) label = "GROK";
+    else if (strcmp(provider, "kiro") == 0) label = "KIRO";
+    else if (strcmp(provider, "muse") == 0) label = "MUSE";
+    else if (strcmp(provider, "opencode") == 0) label = "OPENCODE";
+    else if (strcmp(provider, "pi") == 0) label = "PI";
+
+    size_t i = 0;
+    for (; label[i] && i + 1 < out_sz; i++) {
+        unsigned char c = (unsigned char)label[i];
+        out[i] = (c >= 'a' && c <= 'z') ? (char)(c - 'a' + 'A') : (char)c;
+    }
+    out[i] = '\0';
+}
+
 static void add_model_menu_items(App *app) {
     if (app->menu_count < MAX_MENU_ITEMS) {
         MenuItem *back = &app->menu_items[app->menu_count++];
@@ -1165,16 +1208,22 @@ static void add_model_menu_items(App *app) {
         back->destructive = false;
     }
 
-    char copy[32768];
+    char copy[65536];
     snprintf(copy, sizeof(copy), "%s", app->models_overlay);
     char *saveptr = NULL;
     char *tok = strtok_r(copy, "|", &saveptr);
+    char last_provider[48];
+    last_provider[0] = '\0';
     int added = 0;
     while (tok && app->menu_count < MAX_MENU_ITEMS && added < MAX_MODELS) {
         char key[128];
         char label[96];
+        char prov[48];
+        char mod[80];
         key[0] = '\0';
         label[0] = '\0';
+        prov[0] = '\0';
+        mod[0] = '\0';
         const char *colon = strchr(tok, ':');
         if (colon && colon > tok) {
             size_t klen = (size_t)(colon - tok);
@@ -1186,22 +1235,29 @@ static void add_model_menu_items(App *app) {
             snprintf(key, sizeof(key), "%s", tok);
             snprintf(label, sizeof(label), "%s", tok);
         }
-        MenuItem *mi = &app->menu_items[app->menu_count++];
-        mi->action = ACT_SET_MODEL;
-        mi->destructive = false;
-        snprintf(mi->label, sizeof(mi->label), "%s", label[0] ? label : key);
-        mi->provider[0] = '\0';
-        mi->model[0] = '\0';
         if (strcmp(key, "default") != 0) {
             const char *slash = strchr(key, '/');
             if (slash && slash > key) {
                 size_t plen = (size_t)(slash - key);
-                if (plen >= sizeof(mi->provider)) plen = sizeof(mi->provider) - 1;
-                memcpy(mi->provider, key, plen);
-                mi->provider[plen] = '\0';
-                snprintf(mi->model, sizeof(mi->model), "%s", slash + 1);
+                if (plen >= sizeof(prov)) plen = sizeof(prov) - 1;
+                memcpy(prov, key, plen);
+                prov[plen] = '\0';
+                snprintf(mod, sizeof(mod), "%s", slash + 1);
             }
         }
+        if (prov[0] && strcmp(prov, last_provider) != 0 && app->menu_count + 1 < MAX_MENU_ITEMS) {
+            MenuItem *hdr = &app->menu_items[app->menu_count++];
+            hdr->action = ACT_HEADER;
+            hdr->destructive = false;
+            format_provider_header(prov, hdr->label, sizeof(hdr->label));
+            snprintf(last_provider, sizeof(last_provider), "%s", prov);
+        }
+        MenuItem *mi = &app->menu_items[app->menu_count++];
+        mi->action = ACT_SET_MODEL;
+        mi->destructive = false;
+        snprintf(mi->label, sizeof(mi->label), "%s", label[0] ? label : key);
+        snprintf(mi->provider, sizeof(mi->provider), "%s", prov);
+        snprintf(mi->model, sizeof(mi->model), "%s", mod);
         added++;
         tok = strtok_r(NULL, "|", &saveptr);
     }
@@ -1331,9 +1387,12 @@ static void open_context_menu(App *app, double px, double py) {
     for (int i = pinned_count; i < app->menu_count; i++) {
         if (i > pinned_count && app->menu_items[i].destructive && !app->menu_items[i - 1].destructive) {
             scroll_content_h += 7;
+        } else if (i > pinned_count && app->menu_items[i].action == ACT_HEADER) {
+            scroll_content_h += 7;
         }
-        app->menu_items[i].h = item_h;
-        scroll_content_h += item_h + 2;
+        int row_h = (app->menu_items[i].action == ACT_HEADER) ? 24 : item_h;
+        app->menu_items[i].h = row_h;
+        scroll_content_h += row_h + 2;
     }
 
     int full_mh = pad_top + pinned_h + divider_h + scroll_content_h + pad_bot;
@@ -1371,9 +1430,11 @@ static void open_context_menu(App *app, double px, double py) {
     for (int i = pinned_count; i < app->menu_count; i++) {
         if (i > pinned_count && app->menu_items[i].destructive && !app->menu_items[i - 1].destructive) {
             cur_y += 7;
+        } else if (i > pinned_count && app->menu_items[i].action == ACT_HEADER) {
+            cur_y += 7;
         }
         app->menu_items[i].y = cur_y;
-        cur_y += item_h + 2;
+        cur_y += app->menu_items[i].h + 2;
     }
 
     /* Center currently active model in viewport if scrollable */

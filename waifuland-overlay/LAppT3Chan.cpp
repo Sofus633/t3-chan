@@ -73,6 +73,24 @@ std::string ModelKey(const std::string& provider, const std::string& model)
     return provider + "/" + model;
 }
 
+std::string ProviderDisplayName(const std::string& provider)
+{
+    if (provider.empty()) return "Default";
+    if (provider == "antigravity") return "Antigravity";
+    if (provider == "claudeAgent") return "Claude";
+    if (provider == "codex") return "Codex";
+    if (provider == "cursor") return "Cursor";
+    if (provider == "fx") return "FX";
+    if (provider == "grok") return "Grok";
+    if (provider == "kiro") return "Kiro";
+    if (provider == "muse") return "Muse";
+    if (provider == "opencode") return "OpenCode";
+    if (provider == "pi") return "Pi";
+    std::string out = provider;
+    if (!out.empty()) out[0] = static_cast<char>(toupper(static_cast<unsigned char>(out[0])));
+    return out;
+}
+
 bool UnixSendRecv(const std::string& sockPath, const std::string& payload, std::string* reply, int timeoutMs)
 {
     struct stat st;
@@ -274,6 +292,7 @@ std::vector<T3TalkModel> LocalCatalog()
     {
         T3TalkModel row;
         row.provider = e.provider;
+        row.providerLabel = ProviderDisplayName(row.provider);
         row.model = e.model;
         row.label = e.label;
         row.key = ModelKey(row.provider, row.model);
@@ -285,9 +304,10 @@ std::vector<T3TalkModel> LocalCatalog()
     {
         T3TalkModel row;
         row.provider = provider;
+        row.providerLabel = ProviderDisplayName(provider);
         row.model = model;
         row.key = curKey;
-        row.label = model.empty() ? "Project default" : (provider + " · " + model);
+        row.label = model.empty() ? "Project default" : model;
         row.current = true;
         rows.insert(rows.begin() + (rows.empty() ? 0 : 1), row);
     }
@@ -305,6 +325,8 @@ std::vector<T3TalkModel> ModelsFromJson(const JsonValue& root)
         if (!item.IsObject()) continue;
         T3TalkModel row;
         row.provider = JsonFieldString(&item, "provider");
+        row.providerLabel = JsonFieldString(&item, "provider_label");
+        if (row.providerLabel.empty()) row.providerLabel = ProviderDisplayName(row.provider);
         row.model = JsonFieldString(&item, "model");
         row.label = JsonFieldString(&item, "label");
         row.key = JsonFieldString(&item, "key");

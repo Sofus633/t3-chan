@@ -20,18 +20,34 @@ REASONING_OPTION_IDS = frozenset({
     "thought_level",
 })
 
+PROVIDER_LABELS: dict[str, str] = {
+    "": "Default",
+    "antigravity": "Antigravity",
+    "claudeAgent": "Claude",
+    "codex": "Codex",
+    "cursor": "Cursor",
+    "fx": "FX",
+    "grok": "Grok",
+    "kiro": "Kiro",
+    "muse": "Muse",
+    "opencode": "OpenCode",
+    "pi": "Pi",
+}
+
 DEFAULT_CATALOG: tuple[tuple[str, str, str], ...] = (
     ("", "", "Project default"),
+    ("antigravity", "gemini-4-neon", "Gemini Neon"),
+    ("antigravity", "gemini-4-carbon", "Gemini Carbon"),
+    ("antigravity", "claude-opus-5-5", "Claude Opus 5.5"),
+    ("claudeAgent", "claude-opus-5-6", "Claude Opus 5.6"),
+    ("claudeAgent", "claude-sonnet-5-6", "Claude Sonnet 5.6"),
+    ("codex", "gpt-6-luna", "GPT-6-Luna"),
+    ("cursor", "grok-4.6", "Grok 4.6"),
+    ("cursor", "grok-4.7", "Grok 4.7"),
+    ("cursor", "composer-2.5", "Composer 2.5"),
+    ("cursor", "claude-opus-5-5", "Claude Opus 5.5"),
     ("grok", "grok-4.6", "Grok 4.6"),
     ("grok", "grok-4.5", "Grok 4.5"),
-    ("cursor", "grok-4.6", "Cursor · Grok 4.6"),
-    ("cursor", "grok-4.7", "Cursor · Grok 4.7"),
-    ("cursor", "composer-2.5", "Composer 2.5"),
-    ("cursor", "claude-opus-5-5", "Cursor · Opus 5.5"),
-    ("antigravity", "gemini-4-neon", "Gemini 4 Neon"),
-    ("antigravity", "gemini-4-carbon", "Gemini 4 Carbon"),
-    ("antigravity", "claude-opus-5-5", "Antigravity · Opus 5.5"),
-    ("codex", "gpt-6-luna", "GPT-6 Luna"),
     ("opencode", "opencode/big-pickle", "Big Pickle"),
 )
 
@@ -82,28 +98,115 @@ def settings_path() -> str:
     return os.path.join(home, "userdata", "settings.json")
 
 
-def _cursor_catalog() -> tuple[tuple[str, str, str], ...]:
-    """Use Cursor's installed model catalog so the menu matches Cursor itself."""
-    home = os.environ.get("T3CODE_HOME", os.path.expanduser("~/.t3"))
-    path = os.path.join(home, "caches", "cursor.json")
+def provider_display_name(provider: str, custom_label: str | None = None) -> str:
+    if custom_label and custom_label.strip():
+        return _clean_label(custom_label)
+    pid = str(provider or "").strip()
+    if pid in PROVIDER_LABELS:
+        return PROVIDER_LABELS[pid]
+    return _clean_label(pid.replace("-", " ").replace("_", " ").title()) or "Default"
+
+
+def _provider_instances_meta(settings_file: str | None = None) -> dict[str, dict[str, str]]:
+    """Return enabled provider instance metadata from T3 settings.json."""
+    path = settings_file or settings_path()
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
             data = json.load(f)
     except (OSError, ValueError):
-        return tuple(row for row in DEFAULT_CATALOG if row[0] == "cursor")
+        return {}
+    instances = data.get("providerInstances")
+    if not isinstance(instances, dict):
+        return {}
+    meta: dict[str, dict[str, str]] = {}
+    for pid, inst in instances.items():
+        if isinstance(inst, dict) and inst.get("enabled") is False:
+            continue
+        driver = ""
+        label = ""
+        if isinstance(inst, dict):
+            driver = str(inst.get("driverKind") or inst.get("driver") or "").strip()
+            label = str(inst.get("label") or inst.get("name") or "").strip()
+        meta[str(pid)] = {"driver": driver or str(pid), "label": label}
+    return meta
 
+
+def _load_provider_cache(provider_id: str, cache_name: str | None = None) -> list[tuple[str, str, str]]:
+    home = os.environ.get("T3CODE_HOME", os.path.expanduser("~/.t3"))
+    path = os.path.join(home, "caches", f"{cache_name or provider_id}.json")
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return []
     models = data.get("models") if isinstance(data, dict) else None
     if not isinstance(models, list):
-        return tuple(row for row in DEFAULT_CATALOG if row[0] == "cursor")
-    rows = []
+        return []
+    rows: list[tuple[str, str, str]] = []
     for model in models:
         if not isinstance(model, dict):
             continue
         slug = str(model.get("slug") or "").strip()
         name = str(model.get("name") or slug).strip()
         if slug and name:
-            rows.append(("cursor", slug, name))
-    return tuple(rows) or tuple(row for row in DEFAULT_CATALOG if row[0] == "cursor")
+            rows.append((provider_id, slug, name))
+    return rows
+
+
+def _discover_provider_catalog(enabled: set[str] | None = None) -> tuple[tuple[str, str, str], ...]:
+    """Load installed model catalogs for all T3 providers, grouped by provider."""
+    meta = _provider_instances_meta()
+    home = os.environ.get("T3CODE_HOME", os.path.expanduser("~/.t3"))
+    caches_dir = os.path.join(home, "caches")
+
+    provider_ids: list[str] = []
+    seen_pids: set[str] = set()
+
+    def _add_pid(pid: str) -> None:
+        if not pid or pid in seen_pids:
+            return
+        if enabled is not None and pid not in enabled:
+            return
+        seen_pids.add(pid)
+        provider_ids.append(pid)
+
+    # 1. Enabled provider instances from T3 settings.json
+    for pid in meta:
+        _add_pid(pid)
+
+    # 2. Any provider cache files present in ~/.t3/caches/*.json
+    try:
+        cache_files = sorted(os.listdir(caches_dir))
+    except OSError:
+        cache_files = []
+    for fname in cache_files:
+        if not fname.endswith(".json"):
+            continue
+        pid = fname[:-5]
+        if _load_provider_cache(pid):
+            _add_pid(pid)
+
+    # 3. Fallback providers from DEFAULT_CATALOG when caches/settings are absent
+    for pid, _, _ in DEFAULT_CATALOG:
+        if pid:
+            _add_pid(pid)
+
+    # Sort providers alphabetically by display name for clean, predictable grouping
+    provider_ids.sort(key=lambda p: provider_display_name(p, meta.get(p, {}).get("label")).lower())
+
+    rows: list[tuple[str, str, str]] = [("", "", "Project default")]
+    for pid in provider_ids:
+        cached = _load_provider_cache(pid)
+        if not cached:
+            driver = meta.get(pid, {}).get("driver")
+            if driver and driver != pid:
+                cached = _load_provider_cache(pid, driver)
+        if cached:
+            rows.extend(cached)
+        else:
+            fallback = [row for row in DEFAULT_CATALOG if row[0] == pid]
+            rows.extend(fallback)
+    return tuple(rows)
 
 
 def _read_config_map(path: str | None = None) -> dict[str, str]:
@@ -220,11 +323,10 @@ def catalog_entries(
 ) -> list[dict[str, Any]]:
     current = current or {"provider": "", "model": ""}
     cur_key = model_key(current.get("provider", ""), current.get("model", ""))
+    meta = _provider_instances_meta()
     rows: list[dict[str, Any]] = []
     seen: set[str] = set()
-    source_catalog = catalog or tuple(
-        row for row in DEFAULT_CATALOG if row[0] != "cursor"
-    ) + _cursor_catalog()
+    source_catalog = catalog if catalog is not None else _discover_provider_catalog(enabled=enabled)
     for provider, model, label in source_catalog:
         key = model_key(provider, model)
         if key in seen:
@@ -234,6 +336,7 @@ def catalog_entries(
         seen.add(key)
         rows.append({
             "provider": provider,
+            "provider_label": provider_display_name(provider, meta.get(provider, {}).get("label")),
             "model": model,
             "label": _clean_label(label),
             "key": key,
@@ -243,15 +346,18 @@ def catalog_entries(
         provider = str(current.get("provider", "")).strip()
         model = str(current.get("model", "")).strip()
         label = _clean_label(model or "Project default")
-        if provider and model:
-            label = _clean_label(f"{provider} · {model}")
-        rows.insert(1 if rows else 0, {
+        entry = {
             "provider": provider,
+            "provider_label": provider_display_name(provider, meta.get(provider, {}).get("label")),
             "model": model,
             "label": label,
             "key": cur_key,
             "current": True,
-        })
+        }
+        insert_at = next((idx for idx, r in enumerate(rows) if r["provider"] == provider), None)
+        if insert_at is None:
+            insert_at = 1 if rows and rows[0]["provider"] == "" else 0
+        rows.insert(insert_at, entry)
     return rows
 
 

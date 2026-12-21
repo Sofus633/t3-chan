@@ -10,6 +10,7 @@ struct ContextMenuItem
     std::string id;
     std::string label;
     bool isSeparator = false;
+    bool isHeader = false;
     bool isDanger = false;
     bool isChecked = false;
     bool enabled = true;

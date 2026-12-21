@@ -1371,6 +1371,66 @@ class TestExplanationMode(unittest.TestCase):
                 os.environ.clear()
                 os.environ.update(old)
 
+    def test_list_talk_models_includes_all_t3_providers_grouped(self):
+        from control.talk_models import list_talk_models
+
+        with tempfile.TemporaryDirectory() as td:
+            t3home = os.path.join(td, "t3home")
+            caches = os.path.join(t3home, "caches")
+            userdata = os.path.join(t3home, "userdata")
+            os.makedirs(caches, exist_ok=True)
+            os.makedirs(userdata, exist_ok=True)
+            with open(os.path.join(userdata, "settings.json"), "w", encoding="utf-8") as f:
+                json.dump({
+                    "providerInstances": {
+                        "claudeAgent": {"enabled": True, "driverKind": "claudeAgent"},
+                        "antigravity": {"enabled": True, "driverKind": "antigravity"},
+                        "opencode": {"enabled": True, "driverKind": "opencode"},
+                        "disabledProv": {"enabled": False, "driverKind": "grok"},
+                    }
+                }, f)
+            with open(os.path.join(caches, "claudeAgent.json"), "w", encoding="utf-8") as f:
+                json.dump({"models": [{"slug": "claude-opus-5-6", "name": "Claude Opus 5.6"}]}, f)
+            with open(os.path.join(caches, "antigravity.json"), "w", encoding="utf-8") as f:
+                json.dump({"models": [{"slug": "gemini-4-neon", "name": "Gemini Neon"}]}, f)
+            with open(os.path.join(caches, "opencode.json"), "w", encoding="utf-8") as f:
+                json.dump({"models": [{"slug": "opencode/big-pickle", "name": "Big Pickle"}]}, f)
+
+            cfg = os.path.join(td, "config")
+            with open(cfg, "w", encoding="utf-8") as f:
+                f.write('T3_PROVIDER="opencode"\nT3_MODEL="colibri/qwen4"\n')
+
+            old = os.environ.copy()
+            try:
+                os.environ["T3_CHAN_CONFIG"] = cfg
+                os.environ["T3CODE_HOME"] = t3home
+                os.environ.pop("T3_CHAN_T3_SETTINGS", None)
+                listed = list_talk_models()
+                models = listed["models"]
+                providers = [m["provider"] for m in models]
+                # Grouped contiguously: default, antigravity, claudeAgent, opencode (with custom current inside opencode)
+                self.assertEqual(providers[0], "")
+                self.assertIn("antigravity", providers)
+                self.assertIn("claudeAgent", providers)
+                self.assertIn("opencode", providers)
+                self.assertNotIn("disabledProv", providers)
+                # Contiguous provider runs (each provider appears in a single block)
+                runs = []
+                for p in providers:
+                    if not runs or runs[-1] != p:
+                        runs.append(p)
+                self.assertEqual(len(runs), len(set(runs)))
+                self.assertEqual(
+                    next(m["provider_label"] for m in models if m["provider"] == "claudeAgent"),
+                    "Claude",
+                )
+                self.assertTrue(
+                    next(m["current"] for m in models if m["key"] == "opencode/colibri/qwen4")
+                )
+            finally:
+                os.environ.clear()
+                os.environ.update(old)
+
 
 if __name__ == "__main__":
     unittest.main()
