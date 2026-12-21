@@ -370,14 +370,18 @@ def main(argv: list[str] | None = None) -> int:
                 if child.proc is not None:
                     rc = child.proc.poll()
                     if rc is not None:
-                        uptime = now - child.started_at
-                        if uptime >= 30.0:
-                            child.backoff = base_delay
-                        delay = child.backoff
-                        child.backoff = min(max_delay, child.backoff * 2.0)
                         child.proc = None
-                        child.restart_at = now + delay
-                        log(f"{child.name} exited with code {rc}; restarting in {delay:.1f}s")
+                        if rc == 0:
+                            child.restart_at = 0.0
+                            log(f"{child.name} exited cleanly (code 0); not restarting")
+                        else:
+                            uptime = now - child.started_at
+                            if uptime >= 30.0:
+                                child.backoff = base_delay
+                            delay = child.backoff
+                            child.backoff = min(max_delay, child.backoff * 2.0)
+                            child.restart_at = now + delay
+                            log(f"{child.name} exited with code {rc}; restarting in {delay:.1f}s")
                 elif child.restart_at > 0.0 and now >= child.restart_at:
                     spawn_child(child)
 

@@ -138,6 +138,34 @@ else
     fail "t3-chan-daemon supervision test failed"
 fi
 
+# Clean exit (code 0) must NOT respawn (e.g. closing Waifuland via context menu)
+cat >"$DAEMON_TMP/bin/waifuland" <<'MOCKWAIFU'
+#!/usr/bin/env bash
+echo "waifu-start" >> "${DAEMON_TEST_CLEAN_LOG:?}"
+exit 0
+MOCKWAIFU
+chmod +x "$DAEMON_TMP/bin/waifuland"
+cat >"$DAEMON_TMP/clean.config" <<'DCFG2'
+CONTROL_ENABLED=0
+BUBBLE_ENABLED=0
+AVATAR_ENABLED=1
+TTS_ENABLED=0
+WHISPER_SERVER_ENABLED=0
+DCFG2
+WAYLAND_DISPLAY="wayland-test" \
+DAEMON_TEST_CLEAN_LOG="$DAEMON_TMP/clean.log" \
+"$REPO_DIR/bin/t3-chan-daemon" --config "$DAEMON_TMP/clean.config" --bin-dir "$DAEMON_TMP/bin" \
+    --only waifuland --restart-delay 0.1 >/dev/null 2>&1 &
+CLEAN_PID=$!
+sleep 0.6
+kill -TERM "$CLEAN_PID" 2>/dev/null || true
+wait "$CLEAN_PID" 2>/dev/null || true
+if [[ $(grep -c '^waifu-start$' "$DAEMON_TMP/clean.log" 2>/dev/null || echo 0) -eq 1 ]]; then
+    ok "t3-chan-daemon does not respawn children that exit cleanly (code 0)"
+else
+    fail "t3-chan-daemon respawned a child after clean exit (code 0)"
+fi
+
 # 6. C speech bubble & draw overlay build tests (when wayland-scanner + pkg-config available)
 if command -v wayland-scanner >/dev/null 2>&1 && pkg-config --exists wayland-client cairo pangocairo wayland-protocols 2>/dev/null; then
     if make -C "$REPO_DIR/bubble" clean >/dev/null && make -C "$REPO_DIR/bubble" >/dev/null && "$REPO_DIR/bubble/t3-chan-bubble" --version | grep -q "t3-chan-bubble" && make -C "$REPO_DIR/bubble" clean >/dev/null; then
