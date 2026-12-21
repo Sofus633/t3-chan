@@ -248,8 +248,13 @@ install_core_bins() {
 install_whisper() {
     [[ $DO_WHISPER -eq 1 ]] || { info "Skipping whisper.cpp (--no-whisper)"; return 0; }
     local wdir="$DATA_DIR/whisper.cpp"
+    if [[ ! -e "$wdir" && -x "$HOME/whisper.cpp/build/bin/whisper-cli" ]]; then
+        info "Reusing existing whisper.cpp at $HOME/whisper.cpp -> $wdir"
+        run mkdir -p "$DATA_DIR"
+        run ln -s "$HOME/whisper.cpp" "$wdir"
+    fi
     info "Setting up whisper.cpp (model: $WHISPER_MODEL_NAME) in $wdir..."
-    if [[ ! -d "$wdir/.git" ]]; then
+    if [[ ! -d "$wdir/.git" && ! -x "$wdir/build/bin/whisper-cli" ]]; then
         run git clone --depth 1 "$WHISPER_REPO" "$wdir"
     fi
     if [[ ! -x "$wdir/build/bin/whisper-cli" ]]; then

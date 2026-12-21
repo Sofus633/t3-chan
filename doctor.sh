@@ -63,8 +63,22 @@ else
 fi
 
 # 4. whisper.cpp
-WDIR="${WHISPER_DIR:-$DATA_DIR/whisper.cpp}"
+WDIR="${WHISPER_DIR:-}"
+if [[ -z $WDIR ]]; then
+    if [[ -x "$DATA_DIR/whisper.cpp/build/bin/whisper-cli" ]]; then
+        WDIR="$DATA_DIR/whisper.cpp"
+    elif [[ -x "$HOME/whisper.cpp/build/bin/whisper-cli" ]]; then
+        WDIR="$HOME/whisper.cpp"
+    elif [[ -d "$DATA_DIR/whisper.cpp" ]]; then
+        WDIR="$DATA_DIR/whisper.cpp"
+    elif [[ -d "$HOME/whisper.cpp" ]]; then
+        WDIR="$HOME/whisper.cpp"
+    else
+        WDIR="$DATA_DIR/whisper.cpp"
+    fi
+fi
 WCLI="${WHISPER_CLI:-$WDIR/build/bin/whisper-cli}"
+[[ -x $WCLI ]] || WCLI="$HOME/whisper.cpp/build/bin/whisper-cli"
 [[ -x $WCLI ]] || WCLI="$(command -v whisper-cli || true)"
 if [[ -n $WCLI && -x $WCLI ]]; then
     ok "Found whisper-cli ($WCLI)"

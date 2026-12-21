@@ -346,6 +346,23 @@ else
     fail "t3-chan explain --dry-run CLI dispatch"
 fi
 
+# Case I: whisper.cpp discovery falls back to $HOME/whisper.cpp when $DATA_DIR/whisper.cpp is absent
+WHISPER_TMP="$(mktemp -d)"
+mkdir -p "$WHISPER_TMP/home/whisper.cpp/build/bin" "$WHISPER_TMP/home/whisper.cpp/models" \
+         "$WHISPER_TMP/xdg-cfg/t3-chan" "$WHISPER_TMP/xdg-data/t3-chan"
+printf '#!/usr/bin/env bash\nexit 0\n' >"$WHISPER_TMP/home/whisper.cpp/build/bin/whisper-cli"
+chmod +x "$WHISPER_TMP/home/whisper.cpp/build/bin/whisper-cli"
+printf 'dummy' >"$WHISPER_TMP/home/whisper.cpp/models/ggml-small.bin"
+DOCTOR_OUT=$(HOME="$WHISPER_TMP/home" XDG_CONFIG_HOME="$WHISPER_TMP/xdg-cfg" XDG_DATA_HOME="$WHISPER_TMP/xdg-data" \
+    "$REPO_DIR/doctor.sh" 2>&1 || true)
+if grep -q "Found whisper-cli ($WHISPER_TMP/home/whisper.cpp/build/bin/whisper-cli)" <<<"$DOCTOR_OUT" \
+   && grep -q "Found Whisper model ($WHISPER_TMP/home/whisper.cpp/models/ggml-small.bin)" <<<"$DOCTOR_OUT"; then
+    ok "doctor.sh discovers fallback \$HOME/whisper.cpp"
+else
+    fail "doctor.sh did not discover fallback \$HOME/whisper.cpp"
+fi
+rm -rf "$WHISPER_TMP"
+
 rm -rf "$ROUTING_TMP"
 
 # 8. Strict PII / personal-path leak scan across repository files

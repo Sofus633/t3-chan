@@ -60,10 +60,10 @@ T3_MODEL=""
 T3_REASONING_OPTION=""
 T3_REASONING_VALUE=""
 VOICE_HINT=1
-WHISPER_DIR="$DATA_DIR/whisper.cpp"
+WHISPER_DIR=""
 WHISPER_CLI=""
-WHISPER_MODEL="$DATA_DIR/whisper.cpp/models/ggml-small.bin"
-WHISPER_VAD_MODEL="$DATA_DIR/whisper.cpp/models/ggml-silero-v6.2.0.bin"
+WHISPER_MODEL=""
+WHISPER_VAD_MODEL=""
 WHISPER_LANG="auto"
 WHISPER_MIC=""
 WHISPER_THREADS=0
@@ -102,6 +102,22 @@ TYPE_SPEAK_INPUT=0
 
 [[ -r $CONFIG_FILE ]] && source "$CONFIG_FILE"
 
+if [[ -z ${WHISPER_DIR:-} ]]; then
+    if [[ -x "$DATA_DIR/whisper.cpp/build/bin/whisper-cli" ]]; then
+        WHISPER_DIR="$DATA_DIR/whisper.cpp"
+    elif [[ -x "$HOME/whisper.cpp/build/bin/whisper-cli" ]]; then
+        WHISPER_DIR="$HOME/whisper.cpp"
+    elif [[ -d "$DATA_DIR/whisper.cpp" ]]; then
+        WHISPER_DIR="$DATA_DIR/whisper.cpp"
+    elif [[ -d "$HOME/whisper.cpp" ]]; then
+        WHISPER_DIR="$HOME/whisper.cpp"
+    else
+        WHISPER_DIR="$DATA_DIR/whisper.cpp"
+    fi
+fi
+[[ -n ${WHISPER_MODEL:-} ]] || WHISPER_MODEL="$WHISPER_DIR/models/ggml-small.bin"
+[[ -n ${WHISPER_VAD_MODEL:-} ]] || WHISPER_VAD_MODEL="$WHISPER_DIR/models/ggml-silero-v6.2.0.bin"
+
 if [[ ${WHISPER_THREADS:-0} -le 0 ]]; then
     _cores=$(nproc 2>/dev/null || echo 4)
     WHISPER_THREADS=$(( _cores > 2 ? _cores - 2 : 1 ))
@@ -123,6 +139,8 @@ resolve_whisper_cli() {
         printf '%s' "$WHISPER_CLI"
     elif [[ -x "$WHISPER_DIR/build/bin/whisper-cli" ]]; then
         printf '%s' "$WHISPER_DIR/build/bin/whisper-cli"
+    elif [[ -x "$HOME/whisper.cpp/build/bin/whisper-cli" ]]; then
+        printf '%s' "$HOME/whisper.cpp/build/bin/whisper-cli"
     elif command -v whisper-cli >/dev/null 2>&1; then
         command -v whisper-cli
     fi
@@ -1309,8 +1327,16 @@ EOF
     wcli=$(resolve_whisper_cli)
     if [[ -z $wcli ]]; then
         rm -f "$clip"
-        log "ERROR: whisper-cli not found (checked WHISPER_CLI and $WHISPER_DIR/build/bin/whisper-cli)"
+        log "ERROR: whisper-cli not found (checked WHISPER_CLI, $WHISPER_DIR/build/bin/whisper-cli, and $HOME/whisper.cpp/build/bin/whisper-cli)"
         notify "Error: whisper-cli not found"
+        avatar_schedule_hide 1
+        return 1
+    fi
+
+    if [[ ! -r $WHISPER_MODEL ]]; then
+        rm -f "$clip"
+        log "ERROR: Whisper model not found ($WHISPER_MODEL)"
+        notify "Error: Whisper model not found"
         avatar_schedule_hide 1
         return 1
     fi
