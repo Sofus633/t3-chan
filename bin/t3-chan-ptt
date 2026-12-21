@@ -467,7 +467,7 @@ def main() -> int:
     cfg = load_config()
     keycode = int(os.environ.get("PTT_KEYCODE") or cfg.get("PTT_KEYCODE", "275"))
     keyname = os.environ.get("PTT_KEYNAME") or cfg.get("PTT_KEYNAME", BTN_NAMES.get(keycode, f"code {keycode}"))
-    debounce_s = float(os.environ.get("PTT_DEBOUNCE_MS") or cfg.get("PTT_DEBOUNCE_MS", "100")) / 1000.0
+    debounce_s = float(os.environ.get("PTT_DEBOUNCE_MS") or cfg.get("PTT_DEBOUNCE_MS", "40")) / 1000.0
     type_enabled, type_mods, type_keycode, type_label = resolve_type_binding(cfg)
 
     holding = False

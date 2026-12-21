@@ -361,6 +361,21 @@ if grep -q "Found whisper-cli ($WHISPER_TMP/home/whisper.cpp/build/bin/whisper-c
 else
     fail "doctor.sh did not discover fallback \$HOME/whisper.cpp"
 fi
+
+# Case J: t3-chan-daemon --dry-run plans warm whisper-server and t3-chan-tts --daemon when present
+mkdir -p "$WHISPER_TMP/bin" "$WHISPER_TMP/xdg-data/t3-chan/models"
+printf '#!/usr/bin/env bash\nexit 0\n' >"$WHISPER_TMP/home/whisper.cpp/build/bin/whisper-server"
+printf '#!/usr/bin/env bash\nexit 0\n' >"$WHISPER_TMP/bin/t3-chan-tts"
+chmod +x "$WHISPER_TMP/home/whisper.cpp/build/bin/whisper-server" "$WHISPER_TMP/bin/t3-chan-tts"
+printf 'dummy' >"$WHISPER_TMP/xdg-data/t3-chan/models/kokoro-v1.0.onnx"
+PLAN_OUT=$(HOME="$WHISPER_TMP/home" XDG_CONFIG_HOME="$WHISPER_TMP/xdg-cfg" XDG_DATA_HOME="$WHISPER_TMP/xdg-data" \
+    "$REPO_DIR/bin/t3-chan-daemon" --dry-run --config "$WHISPER_TMP/xdg-cfg/t3-chan/config" --bin-dir "$WHISPER_TMP/bin" 2>&1 || true)
+if grep -q "^whisper: $WHISPER_TMP/home/whisper.cpp/build/bin/whisper-server " <<<"$PLAN_OUT" \
+   && grep -q "^tts: $WHISPER_TMP/bin/t3-chan-tts --daemon$" <<<"$PLAN_OUT"; then
+    ok "t3-chan-daemon --dry-run plans warm whisper-server and tts daemon"
+else
+    fail "t3-chan-daemon --dry-run did not plan whisper/tts daemons"
+fi
 rm -rf "$WHISPER_TMP"
 
 rm -rf "$ROUTING_TMP"

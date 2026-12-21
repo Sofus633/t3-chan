@@ -257,11 +257,11 @@ install_whisper() {
     if [[ ! -d "$wdir/.git" && ! -x "$wdir/build/bin/whisper-cli" ]]; then
         run git clone --depth 1 "$WHISPER_REPO" "$wdir"
     fi
-    if [[ ! -x "$wdir/build/bin/whisper-cli" ]]; then
+    if [[ ! -x "$wdir/build/bin/whisper-cli" || ! -x "$wdir/build/bin/whisper-server" ]]; then
         local jobs
         jobs=$(nproc 2>/dev/null || echo 4)
         run cmake -S "$wdir" -B "$wdir/build" -DCMAKE_BUILD_TYPE=Release
-        run cmake --build "$wdir/build" -j "$jobs" --target whisper-cli
+        run cmake --build "$wdir/build" -j "$jobs" --target whisper-cli whisper-server
     fi
     if [[ ! -f "$wdir/models/ggml-${WHISPER_MODEL_NAME}.bin" ]]; then
         run bash "$wdir/models/download-ggml-model.sh" "$WHISPER_MODEL_NAME"

@@ -68,7 +68,11 @@ WHISPER_LANG="auto"
 WHISPER_MIC=""
 WHISPER_THREADS=0
 WHISPER_AUDIO_CTX=0
+WHISPER_GPU="auto"
+WHISPER_SERVER_ENABLED=1
+WHISPER_SERVER_PORT=18765
 TTS_ENABLED=1
+TTS_DAEMON_ENABLED=1
 TTS_LANG="en"
 TTS_VOICE_EN="anime"
 TTS_VOICE_FR="anime_fr"
@@ -154,6 +158,10 @@ bump_tts_gen() {
 
 stop_tts() {
     bump_tts_gen >/dev/null
+    local tts_sock="${T3_CHAN_TTS_SOCK:-${XDG_RUNTIME_DIR:-/tmp}/t3-chan-tts.sock}"
+    if [[ -S $tts_sock && -x $TTS_BIN ]]; then
+        "$TTS_BIN" --stop >/dev/null 2>&1 || true
+    fi
     if [[ -f $TTS_PIDFILE ]]; then
         local tpid
         tpid=$(cat "$TTS_PIDFILE" 2>/dev/null || true)
@@ -746,19 +754,29 @@ except Exception:
 EOF
 }
 
-thread_exists() {
+# Single-round-trip thread check: returns 0=exists+idle, 3=exists+busy, 1=missing/archived, 2=unreachable
+thread_inspect() {
     local tid="$1"
     [[ -n $tid ]] || return 1
+    local lock_busy=0
+    if ! flock -n "$MAIN_TURN_LOCK" true 2>/dev/null; then
+        lock_busy=1
+    fi
     local out rc=0
     out=$("$T3_BIN" thread show "$tid" --messages 1 --json 2>&1) || rc=$?
-    python3 - "$out" "$rc" <<'EOF'
+    python3 - "$out" "$rc" "$lock_busy" <<'EOF'
 import json, sys
-raw, rc = sys.argv[1].strip(), int(sys.argv[2])
+raw, rc, lock_busy = sys.argv[1].strip(), int(sys.argv[2]), int(sys.argv[3])
 try:
     d = json.loads(raw)
     t = d.get("thread") or {}
     if t.get("threadId"):
-        sys.exit(1 if t.get("archived") else 0)
+        if t.get("archived"):
+            sys.exit(1)
+        st = (t.get("status") or "").lower()
+        if lock_busy or t.get("activeRunId") or st in ("running", "starting", "preparing", "queued", "waiting"):
+            sys.exit(3)
+        sys.exit(0)
     if d.get("error"):
         low = str(d.get("error")).lower()
         if any(k in low for k in ("not found", "no longer available", "archived", "deleted")):
@@ -769,9 +787,15 @@ except Exception:
 low = raw.lower()
 if any(k in low for k in ("no longer available", "not found", "does not exist")):
     sys.exit(1)
-# Server unreachable / 5xx / transient error: keep current_thread intact
 sys.exit(2 if rc != 0 else 1)
 EOF
+}
+
+thread_exists() {
+    local rc=0
+    thread_inspect "$1" || rc=$?
+    [[ $rc -eq 0 || $rc -eq 3 ]] && return 0
+    return "$rc"
 }
 
 thread_is_busy() {
@@ -780,20 +804,9 @@ thread_is_busy() {
     if ! flock -n "$MAIN_TURN_LOCK" true 2>/dev/null; then
         return 0
     fi
-    local out
-    out=$("$T3_BIN" thread show "$tid" --messages 1 --json 2>/dev/null || true)
-    python3 - "$out" <<'EOF'
-import json, sys
-try:
-    d = json.loads(sys.argv[1])
-    t = d.get("thread") or {}
-    st = (t.get("status") or "").lower()
-    if t.get("activeRunId") or st in ("running", "starting", "preparing", "queued", "waiting"):
-        sys.exit(0)
-except Exception:
-    pass
-sys.exit(1)
-EOF
+    local rc=0
+    thread_inspect "$tid" || rc=$?
+    [[ $rc -eq 3 ]]
 }
 
 wait_for_thread_reply() {
@@ -862,7 +875,7 @@ EOF
         if (( elapsed >= max_secs )); then
             return 1
         fi
-        sleep 0.5
+        sleep 0.15
     done
 }
 
@@ -935,15 +948,17 @@ run_subagent() {
         return 0
     fi
 
-    local tid
+    local tid tid_busy=0
     tid=$(get_current_thread)
     if [[ -n $tid ]]; then
-        local exists_rc=0
-        thread_exists "$tid" || exists_rc=$?
-        if [[ $exists_rc -eq 1 ]]; then
+        local inspect_rc=0
+        thread_inspect "$tid" || inspect_rc=$?
+        if [[ $inspect_rc -eq 3 ]]; then
+            tid_busy=1
+        elif [[ $inspect_rc -eq 1 ]]; then
             clear_current_thread
             tid=""
-        elif [[ $exists_rc -eq 2 ]]; then
+        elif [[ $inspect_rc -eq 2 ]]; then
             log "T3 server unreachable while checking thread $tid; keeping stored thread"
             notify "Could not reach T3 Code server"
             avatar_schedule_hide
@@ -953,7 +968,7 @@ run_subagent() {
 
     if [[ -n $tid ]]; then
         # Never queue behind a busy turn: run immediately in parallel instead.
-        if thread_is_busy "$tid"; then
+        if [[ $tid_busy -eq 1 ]]; then
             run_parallel_task "$task" "$tid"
             return $?
         fi
@@ -1125,17 +1140,19 @@ send_to_t3() {
         fi
     fi
 
-    local tid=""
+    local tid="" tid_busy=0
     if [[ $force_new -eq 0 ]]; then
         tid=$(get_current_thread)
         if [[ -n $tid ]]; then
-            local exists_rc=0
-            thread_exists "$tid" || exists_rc=$?
-            if [[ $exists_rc -eq 1 ]]; then
+            local inspect_rc=0
+            thread_inspect "$tid" || inspect_rc=$?
+            if [[ $inspect_rc -eq 3 ]]; then
+                tid_busy=1
+            elif [[ $inspect_rc -eq 1 ]]; then
                 log "stored thread $tid no longer active; will start a new one"
                 clear_current_thread
                 tid=""
-            elif [[ $exists_rc -eq 2 ]]; then
+            elif [[ $inspect_rc -eq 2 ]]; then
                 log "T3 server unreachable while checking thread $tid; keeping stored thread"
                 notify "Could not reach T3 Code server"
                 avatar_schedule_hide
@@ -1151,12 +1168,14 @@ send_to_t3() {
         if [[ $force_new -eq 0 ]]; then
             tid=$(get_current_thread)
             if [[ -n $tid ]]; then
-                local exists_rc=0
-                thread_exists "$tid" || exists_rc=$?
-                if [[ $exists_rc -eq 1 ]]; then
+                local inspect_rc=0
+                thread_inspect "$tid" || inspect_rc=$?
+                if [[ $inspect_rc -eq 3 ]]; then
+                    tid_busy=1
+                elif [[ $inspect_rc -eq 1 ]]; then
                     clear_current_thread
                     tid=""
-                elif [[ $exists_rc -eq 2 ]]; then
+                elif [[ $inspect_rc -eq 2 ]]; then
                     exec 8>&-
                     log "T3 server unreachable while checking thread $tid; keeping stored thread"
                     notify "Could not reach T3 Code server"
@@ -1172,7 +1191,7 @@ send_to_t3() {
 
     # Never queue behind a busy main thread: run immediately in parallel (unless user explicitly said "queue").
     if [[ -n $tid && $cmd_type != "QUEUE" && $force_new -eq 0 && $skip_busy_check -eq 0 && ${BUSY_DEFAULT_SUBAGENT:-1} -eq 1 ]]; then
-        if thread_is_busy "$tid"; then
+        if [[ $tid_busy -eq 1 ]]; then
             run_parallel_task "$transcript" "$tid"
             return $?
         fi
@@ -1278,8 +1297,8 @@ stop_recording_proc() {
     [[ -n $rec_pid ]] || return 1
 
     kill -INT "$rec_pid" 2>/dev/null || true
-    for _ in {1..40}; do kill -0 "$rec_pid" 2>/dev/null || break; sleep 0.05; done
-    kill -0 "$rec_pid" 2>/dev/null && { kill -TERM "$rec_pid" 2>/dev/null || true; sleep 0.2; }
+    for _ in {1..150}; do kill -0 "$rec_pid" 2>/dev/null || break; sleep 0.01; done
+    kill -0 "$rec_pid" 2>/dev/null && { kill -TERM "$rec_pid" 2>/dev/null || true; sleep 0.1; }
     printf '%s' "$wav_path"
     return 0
 }
@@ -1323,44 +1342,65 @@ EOF
         rm -f "$clip"; log "too quiet (${mean_db} dB)"; notify "Too quiet — nothing heard"; avatar_schedule_hide 1; return 1
     fi
 
-    local wcli
-    wcli=$(resolve_whisper_cli)
-    if [[ -z $wcli ]]; then
-        rm -f "$clip"
-        log "ERROR: whisper-cli not found (checked WHISPER_CLI, $WHISPER_DIR/build/bin/whisper-cli, and $HOME/whisper.cpp/build/bin/whisper-cli)"
-        notify "Error: whisper-cli not found"
-        avatar_schedule_hide 1
-        return 1
+    local text="" used_server=0
+    if [[ ${WHISPER_SERVER_ENABLED:-1} -eq 1 ]] && command -v curl >/dev/null 2>&1; then
+        local srv_url="http://127.0.0.1:${WHISPER_SERVER_PORT:-18765}/inference"
+        local srv_out=""
+        if srv_out=$(curl -sf --connect-timeout 0.4 --max-time 30 "$srv_url" \
+            -F "file=@$clip" \
+            -F "response_format=text" \
+            -F "temperature=0.0" \
+            -F "temperature_inc=0.0" 2>/dev/null); then
+            used_server=1
+            text=$(printf '%s' "$srv_out" \
+                | sed -e 's/^[[:space:]]*//' -e '/^$/d' | tr '\n' ' ' | sed 's/[[:space:]]*$//')
+        fi
     fi
 
-    if [[ ! -r $WHISPER_MODEL ]]; then
-        rm -f "$clip"
-        log "ERROR: Whisper model not found ($WHISPER_MODEL)"
-        notify "Error: Whisper model not found"
-        avatar_schedule_hide 1
-        return 1
-    fi
+    if [[ $used_server -eq 0 ]]; then
+        local wcli
+        wcli=$(resolve_whisper_cli)
+        if [[ -z $wcli ]]; then
+            rm -f "$clip"
+            log "ERROR: whisper-cli not found (checked WHISPER_CLI, $WHISPER_DIR/build/bin/whisper-cli, and $HOME/whisper.cpp/build/bin/whisper-cli)"
+            notify "Error: whisper-cli not found"
+            avatar_schedule_hide 1
+            return 1
+        fi
 
-    local vad_args=()
-    if [[ -n ${WHISPER_VAD_MODEL:-} && -r $WHISPER_VAD_MODEL ]]; then
-        vad_args=(--vad -vm "$WHISPER_VAD_MODEL")
-    fi
+        if [[ ! -r $WHISPER_MODEL ]]; then
+            rm -f "$clip"
+            log "ERROR: Whisper model not found ($WHISPER_MODEL)"
+            notify "Error: Whisper model not found"
+            avatar_schedule_hide 1
+            return 1
+        fi
 
-    # Dynamic audio context sizing: avoids encoding 30s of padding on short 2-5s commands
-    local audio_ctx="${WHISPER_AUDIO_CTX:-0}"
-    if [[ $audio_ctx -le 0 ]]; then
-        audio_ctx=$(awk -v d="$duration" 'BEGIN{c=int((d+1.5)*50); c=int((c+63)/64)*64; if(c<256)c=256; if(c>=1400)c=0; print c}')
-    fi
+        local vad_args=()
+        if [[ -n ${WHISPER_VAD_MODEL:-} && -r $WHISPER_VAD_MODEL ]]; then
+            vad_args=(--vad -vm "$WHISPER_VAD_MODEL")
+        fi
 
-    local fast_args=(-t "$WHISPER_THREADS" -bo 1 -bs 1 -ac "$audio_ctx")
-    local text
-    exec 9>"$LOCK_FILE"
-    flock 9
-    text=$("$wcli" \
-              "${vad_args[@]}" -m "$WHISPER_MODEL" -l "$WHISPER_LANG" -nt -np -sns \
-              --no-gpu "${fast_args[@]}" "$clip" 2>>"$LOG" \
-           | sed -e 's/^[[:space:]]*//' -e '/^$/d' | tr '\n' ' ' | sed 's/[[:space:]]*$//')
-    exec 9>&-
+        # Dynamic audio context sizing: avoids encoding 30s of padding on short 2-5s commands
+        local audio_ctx="${WHISPER_AUDIO_CTX:-0}"
+        if [[ $audio_ctx -le 0 ]]; then
+            audio_ctx=$(awk -v d="$duration" 'BEGIN{c=int((d+1.5)*50); c=int((c+63)/64)*64; if(c<256)c=256; if(c>=1400)c=0; print c}')
+        fi
+
+        local gpu_args=()
+        case "${WHISPER_GPU:-auto}" in
+            0|false|no|off) gpu_args=(--no-gpu) ;;
+        esac
+
+        local fast_args=(-t "$WHISPER_THREADS" -bo 1 -bs 1 -ac "$audio_ctx")
+        exec 9>"$LOCK_FILE"
+        flock 9
+        text=$("$wcli" \
+                  "${vad_args[@]}" -m "$WHISPER_MODEL" -l "$WHISPER_LANG" -nt -np -sns \
+                  "${gpu_args[@]}" "${fast_args[@]}" "$clip" 2>>"$LOG" \
+               | sed -e 's/^[[:space:]]*//' -e '/^$/d' | tr '\n' ' ' | sed 's/[[:space:]]*$//')
+        exec 9>&-
+    fi
 
     rm -f "$clip"
 

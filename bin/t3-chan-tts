@@ -36,6 +36,204 @@ for _cand in (DATA_DIR, _REPO_ROOT):
     if os.path.isdir(os.path.join(_cand, "control")) and _cand not in sys.path:
         sys.path.insert(0, _cand)
 
+MODEL_PATH = os.environ.get("T3_CHAN_KOKORO_MODEL", os.path.join(DATA_DIR, "models", "kokoro-v1.0.onnx"))
+VOICES_PATH = os.environ.get("T3_CHAN_KOKORO_VOICES", os.path.join(DATA_DIR, "models", "voices-v1.0.bin"))
+CONFIG_FILE = os.environ.get("T3_CHAN_CONFIG", os.path.join(XDG_CONFIG, "t3-chan", "config"))
+RUN_DIR = os.path.join(XDG_RUNTIME, "t3-chan")
+PID_FILE = os.path.join(RUN_DIR, "tts.pid")
+HIDE_GEN_FILE = os.path.join(RUN_DIR, "avatar_hide_gen")
+WAIFULAND_SOCK = os.path.join(XDG_RUNTIME, "waifuland.sock")
+BUBBLE_SOCK = os.environ.get("T3_CHAN_BUBBLE_SOCK", os.path.join(XDG_RUNTIME, "t3-chan-bubble.sock"))
+TTS_SOCK = os.environ.get("T3_CHAN_TTS_SOCK", os.path.join(XDG_RUNTIME, "t3-chan-tts.sock"))
+LIPSYNC_FPS = 30
+
+
+def _send_daemon_cmd(payload: dict, timeout: float | None = 5.0) -> dict | None:
+    if not os.path.exists(TTS_SOCK):
+        return None
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    if timeout is not None:
+        s.settimeout(timeout)
+    try:
+        s.connect(TTS_SOCK)
+        s.sendall((json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8"))
+        buf = b""
+        while b"\n" not in buf:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+        if not buf:
+            return None
+        return json.loads(buf.split(b"\n", 1)[0].decode("utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return None
+    finally:
+        s.close()
+
+
+def _load_config_fast() -> dict[str, str]:
+    cfg: dict[str, str] = {}
+    candidates = [CONFIG_FILE]
+    legacy = os.path.join(XDG_CONFIG, "t3-voice", "config")
+    if legacy != CONFIG_FILE and not os.path.exists(CONFIG_FILE):
+        candidates.append(legacy)
+    for path in candidates:
+        try:
+            with open(path) as f:
+                for line in f:
+                    line = line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    k, v = k.strip(), v.strip()
+                    try:
+                        parts = shlex.split(v)
+                        v = parts[0] if parts else ""
+                    except ValueError:
+                        v = v.strip("\"'")
+                    cfg[k] = v
+            break
+        except OSError:
+            continue
+    return cfg
+
+
+def _get_setting_fast(cfg: dict[str, str], key: str, default: str) -> str:
+    env_val = os.environ.get(key)
+    if env_val is not None and env_val != "":
+        return env_val
+    cfg_val = cfg.get(key)
+    if cfg_val is not None and cfg_val != "":
+        return cfg_val
+    return default
+
+
+def _maybe_run_daemon_client() -> int | None:
+    """Fast-path: talk to warm t3-chan-tts --daemon over Unix socket without importing ONNX/venv."""
+    argv = sys.argv[1:]
+    if "--stop" in argv:
+        _send_daemon_cmd({"cmd": "stop"}, timeout=0.5)
+        return 0
+    if os.environ.get("T3_CHAN_TTS_NO_DAEMON") == "1":
+        return None
+    bypass = ("--daemon", "--list-voices", "--validate-voice", "--sequence", "-h", "--help", "--version")
+    if any(a in bypass or a.startswith("--sequence=") or a.startswith("--validate-voice=") for a in argv):
+        return None
+    if not os.path.exists(TTS_SOCK):
+        return None
+
+    cfg = _load_config_fast()
+    p = argparse.ArgumentParser(add_help=False)
+    p.add_argument("text", nargs="*")
+    p.add_argument("--lang", default=_get_setting_fast(cfg, "TTS_LANG", "auto"))
+    p.add_argument("--voice", default="")
+    p.add_argument("--voice-en", default=_get_setting_fast(cfg, "TTS_VOICE_EN", "anime"))
+    p.add_argument("--voice-fr", default=_get_setting_fast(cfg, "TTS_VOICE_FR", "anime_fr"))
+    p.add_argument("--speed", type=float, default=float(_get_setting_fast(cfg, "TTS_SPEED", "1.10")))
+    p.add_argument("--max-chars", type=int, default=int(_get_setting_fast(cfg, "TTS_MAX_CHARS", "1200")))
+    p.add_argument("--raw", action="store_true")
+    p.add_argument("--no-auto-hide", action="store_true")
+    p.add_argument("--thinking-after", action="store_true")
+    p.add_argument("--no-motion", action="store_true")
+    p.add_argument("--control-sock", default="")
+    p.add_argument("--frames-dir", default="")
+    try:
+        args, unknown = p.parse_known_args(argv)
+    except SystemExit:
+        return None
+    if unknown:
+        return None
+
+    raw_text = " ".join(args.text).strip() if args.text else sys.stdin.read().strip()
+    if not raw_text:
+        return 0
+
+    try:
+        avatar_hide_delay = float(_get_setting_fast(cfg, "AVATAR_HIDE_DELAY", "4"))
+    except ValueError:
+        avatar_hide_delay = 4.0
+
+    payload = {
+        "cmd": "speak",
+        "text": raw_text,
+        "lang": args.lang,
+        "voice": args.voice,
+        "voice_en": args.voice_en,
+        "voice_fr": args.voice_fr,
+        "speed": args.speed,
+        "max_chars": args.max_chars,
+        "raw": args.raw,
+        "no_auto_hide": args.no_auto_hide,
+        "thinking_after": args.thinking_after,
+        "no_motion": args.no_motion,
+        "avatar_enabled": _get_setting_fast(cfg, "AVATAR_ENABLED", "1") == "1",
+        "avatar_auto_hide": _get_setting_fast(cfg, "AVATAR_AUTO_HIDE", "1") == "1",
+        "avatar_hide_delay": avatar_hide_delay,
+        "bubble_enabled": _get_setting_fast(cfg, "BUBBLE_ENABLED", "1") == "1",
+        "persona_name": _get_setting_fast(cfg, "PERSONA_NAME", "T3-chan"),
+    }
+
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(2.0)
+    try:
+        s.connect(TTS_SOCK)
+    except OSError:
+        s.close()
+        return None
+
+    # Write our PID so avatar_schedule_hide knows TTS is active; forward SIGTERM as daemon stop.
+    os.makedirs(RUN_DIR, exist_ok=True)
+    try:
+        with open(PID_FILE, "w") as f:
+            f.write(str(os.getpid()))
+    except OSError:
+        pass
+
+    def _on_cancel(_signum, _frame):
+        _send_daemon_cmd({"cmd": "stop"}, timeout=0.5)
+        try:
+            s.close()
+        except OSError:
+            pass
+        os._exit(0)
+
+    signal.signal(signal.SIGTERM, _on_cancel)
+    signal.signal(signal.SIGINT, _on_cancel)
+
+    try:
+        s.settimeout(None)
+        s.sendall((json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8"))
+        buf = b""
+        while b"\n" not in buf:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+        if not buf:
+            return None
+        resp = json.loads(buf.split(b"\n", 1)[0].decode("utf-8", errors="replace"))
+        return 0 if resp.get("ok") else 1
+    except (OSError, ValueError):
+        return None
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+        try:
+            with open(PID_FILE) as f:
+                if f.read().strip() == str(os.getpid()):
+                    os.unlink(PID_FILE)
+        except OSError:
+            pass
+
+
+if __name__ == "__main__":
+    _fast_rc = _maybe_run_daemon_client()
+    if _fast_rc is not None:
+        sys.exit(_fast_rc)
+
 # Auto-reexec into t3-chan's isolated venv if invoked with system python3
 if os.environ.get("T3_CHAN_VENV_ACTIVE") != "1" and os.path.exists(VENV_PYTHON):
     try:
@@ -48,16 +246,6 @@ if os.environ.get("T3_CHAN_VENV_ACTIVE") != "1" and os.path.exists(VENV_PYTHON):
 import numpy as np  # noqa: E402
 import soundfile as sf  # noqa: E402
 from kokoro_onnx import Kokoro  # noqa: E402
-
-MODEL_PATH = os.environ.get("T3_CHAN_KOKORO_MODEL", os.path.join(DATA_DIR, "models", "kokoro-v1.0.onnx"))
-VOICES_PATH = os.environ.get("T3_CHAN_KOKORO_VOICES", os.path.join(DATA_DIR, "models", "voices-v1.0.bin"))
-CONFIG_FILE = os.environ.get("T3_CHAN_CONFIG", os.path.join(XDG_CONFIG, "t3-chan", "config"))
-RUN_DIR = os.path.join(XDG_RUNTIME, "t3-chan")
-PID_FILE = os.path.join(RUN_DIR, "tts.pid")
-HIDE_GEN_FILE = os.path.join(RUN_DIR, "avatar_hide_gen")
-WAIFULAND_SOCK = os.path.join(XDG_RUNTIME, "waifuland.sock")
-BUBBLE_SOCK = os.environ.get("T3_CHAN_BUBBLE_SOCK", os.path.join(XDG_RUNTIME, "t3-chan-bubble.sock"))
-LIPSYNC_FPS = 30
 
 VOICE_PRESETS = {
     "anime": ("jf_tebukuro:0.40+jf_alpha:0.35+af_jessica:0.25", "Cute anime girl (English)"),
@@ -433,17 +621,24 @@ def detect_lang(text: str, forced: str) -> str:
 
 def split_sentences(text: str) -> list[str]:
     parts = re.split(r"(?<=[.!?])\s+", text)
-    chunks = []
+    chunks: list[str] = []
     buf = ""
     for p in parts:
         p = p.strip()
         if not p:
             continue
-        if len(buf) + len(p) + 1 <= 260:
+        # Keep the very first chunk short (one sentence / <=110 chars) so playback starts ASAP
+        # while subsequent sentences synthesize in parallel in the background.
+        limit = 110 if not chunks else 260
+        if not buf:
+            buf = p
+            if not chunks and len(buf) >= 24:
+                chunks.append(buf)
+                buf = ""
+        elif len(buf) + len(p) + 1 <= limit:
             buf = f"{buf} {p}".strip()
         else:
-            if buf:
-                chunks.append(buf)
+            chunks.append(buf)
             buf = p
     if buf:
         chunks.append(buf)
@@ -758,6 +953,279 @@ def run_tts_sequence(
     return 0
 
 
+def _speak_with_kokoro(
+    kokoro: Kokoro,
+    voice_cache: dict[str, object],
+    *,
+    raw_text: str,
+    lang_arg: str,
+    voice_arg: str,
+    voice_en: str,
+    voice_fr: str,
+    speed: float,
+    max_chars: int,
+    raw: bool,
+    no_auto_hide: bool,
+    thinking_after: bool,
+    no_motion: bool,
+    avatar_enabled: bool,
+    avatar_auto_hide: bool,
+    avatar_hide_delay: float,
+    bubble_enabled: bool,
+    persona_name: str,
+    job_stop: threading.Event,
+) -> int:
+    """Synthesize and play text using an already-loaded Kokoro instance."""
+    global current_player
+    spoken = raw_text if raw else clean_for_speech(raw_text, max_chars)
+    if not spoken:
+        return 0
+
+    lang = detect_lang(spoken, lang_arg.lower())
+    voice_spec = voice_arg.strip() or (voice_fr if lang == "fr-fr" else voice_en)
+    chunks = split_sentences(spoken)
+    if not chunks:
+        return 0
+
+    voice_vec = voice_cache.get(voice_spec)
+    if voice_vec is None:
+        try:
+            voice_vec = resolve_voice(kokoro, voice_spec)
+        except ValueError as e:
+            print(f"[t3-chan-tts] {e}; falling back to af_heart", file=sys.stderr)
+            voice_vec = "af_heart"
+        voice_cache[voice_spec] = voice_vec
+
+    audio_q: queue.Queue = queue.Queue(maxsize=2)
+    waifu = WaifulandClient(avatar_enabled)
+
+    def producer():
+        try:
+            for chunk in chunks:
+                if job_stop.is_set() or stop_event.is_set():
+                    break
+                samples, sr = kokoro.create(chunk, voice=voice_vec, speed=speed, lang=lang)
+                if job_stop.is_set() or stop_event.is_set():
+                    break
+                envelope = compute_mouth_envelope(samples, sr) if avatar_enabled else []
+                word_sched = compute_word_schedule(chunk, samples, sr) if bubble_enabled else []
+                os.makedirs(RUN_DIR, exist_ok=True)
+                tmp = tempfile.NamedTemporaryFile(prefix="t3tts-", suffix=".wav", dir=RUN_DIR, delete=False)
+                tmp.close()
+                sf.write(tmp.name, samples, sr)
+                audio_q.put((tmp.name, envelope, chunk, word_sched))
+        except Exception as e:
+            print(f"[t3-chan-tts] synthesis error: {e}", file=sys.stderr)
+        finally:
+            audio_q.put(None)
+
+    t = threading.Thread(target=producer, daemon=True)
+    t.start()
+
+    shown = False
+    try:
+        while not (job_stop.is_set() or stop_event.is_set()):
+            try:
+                item = audio_q.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            if item is None:
+                break
+            wav_path, envelope, chunk_text, word_sched = item
+            try:
+                if not (job_stop.is_set() or stop_event.is_set()):
+                    if not shown:
+                        waifu.ensure_visible()
+                        waifu.react_speaking(with_motion=not no_motion)
+                        if bubble_enabled and persona_name:
+                            bubble_send(f"NAME {persona_name}", True)
+                        shown = True
+                    _play_wav_chunk(
+                        wav_path,
+                        envelope,
+                        chunk_text,
+                        word_sched,
+                        waifu=waifu,
+                        avatar_enabled=avatar_enabled,
+                        bubble_enabled=bubble_enabled,
+                    )
+            finally:
+                current_player = None
+                try:
+                    os.unlink(wav_path)
+                except OSError:
+                    pass
+            if job_stop.is_set() or stop_event.is_set():
+                break
+    finally:
+        interrupted = job_stop.is_set() or stop_event.is_set()
+        if avatar_enabled:
+            waifu.finish_speaking(thinking_after=thinking_after and not interrupted)
+            waifu.close()
+        if (shown or bubble_enabled) and avatar_auto_hide and not no_auto_hide and not interrupted:
+            schedule_avatar_hide(avatar_hide_delay)
+        while not audio_q.empty():
+            leftover = audio_q.get_nowait()
+            if leftover:
+                lpath = leftover[0] if isinstance(leftover, tuple) else leftover
+                try:
+                    os.unlink(lpath)
+                except OSError:
+                    pass
+        t.join(timeout=0.2)
+    return 0
+
+
+def run_tts_daemon(*, default_voice_en: str, default_speed: float) -> int:
+    """Keep Kokoro-82M warm in RAM and serve low-latency TTS requests on TTS_SOCK."""
+    global current_player
+    daemon_stop = threading.Event()
+    speak_lock = threading.Lock()
+    state_lock = threading.Lock()
+    active_job_stop: list[threading.Event | None] = [None]
+
+    def cancel_active() -> None:
+        with state_lock:
+            ev = active_job_stop[0]
+            if ev is not None:
+                ev.set()
+        stop_event.set()
+        if current_player and current_player.poll() is None:
+            try:
+                current_player.terminate()
+            except OSError:
+                pass
+
+    def _on_sig(_signum, _frame):
+        daemon_stop.set()
+        cancel_active()
+
+    signal.signal(signal.SIGTERM, _on_sig)
+    signal.signal(signal.SIGINT, _on_sig)
+
+    t0 = time.perf_counter()
+    in_ort_init.set()
+    kokoro = Kokoro(MODEL_PATH, VOICES_PATH)
+    in_ort_init.clear()
+    voice_cache: dict[str, object] = {}
+    try:
+        warm_voice = resolve_voice(kokoro, default_voice_en)
+        voice_cache[default_voice_en] = warm_voice
+        kokoro.create("Hi.", voice=warm_voice, speed=default_speed, lang="en-us")
+    except Exception:
+        pass
+    print(f"[t3-chan-tts] daemon warm in {time.perf_counter() - t0:.2f}s on {TTS_SOCK}", flush=True)
+
+    os.makedirs(os.path.dirname(TTS_SOCK) or RUN_DIR, exist_ok=True)
+    try:
+        os.unlink(TTS_SOCK)
+    except OSError:
+        pass
+
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(TTS_SOCK)
+    try:
+        os.chmod(TTS_SOCK, 0o600)
+    except OSError:
+        pass
+    srv.listen(16)
+    srv.settimeout(0.25)
+
+    def handle_conn(conn: socket.socket) -> None:
+        try:
+            conn.settimeout(5.0)
+            buf = b""
+            while b"\n" not in buf and len(buf) < 1_048_576:
+                chunk = conn.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+            if not buf:
+                return
+            req = json.loads(buf.split(b"\n", 1)[0].decode("utf-8", errors="replace"))
+            cmd = req.get("cmd")
+            if cmd == "ping":
+                conn.sendall(b'{"ok":true}\n')
+                return
+            if cmd == "stop":
+                cancel_active()
+                conn.sendall(b'{"ok":true}\n')
+                return
+            if cmd == "speak":
+                cancel_active()
+                with speak_lock:
+                    if daemon_stop.is_set():
+                        conn.sendall(b'{"ok":false,"error":"stopping"}\n')
+                        return
+                    stop_event.clear()
+                    job_stop = threading.Event()
+                    with state_lock:
+                        active_job_stop[0] = job_stop
+                    try:
+                        _speak_with_kokoro(
+                            kokoro,
+                            voice_cache,
+                            raw_text=str(req.get("text") or ""),
+                            lang_arg=str(req.get("lang") or "auto"),
+                            voice_arg=str(req.get("voice") or ""),
+                            voice_en=str(req.get("voice_en") or default_voice_en),
+                            voice_fr=str(req.get("voice_fr") or "anime_fr"),
+                            speed=float(req.get("speed") or default_speed),
+                            max_chars=int(req.get("max_chars") if req.get("max_chars") is not None else 1200),
+                            raw=bool(req.get("raw")),
+                            no_auto_hide=bool(req.get("no_auto_hide")),
+                            thinking_after=bool(req.get("thinking_after")),
+                            no_motion=bool(req.get("no_motion")),
+                            avatar_enabled=bool(req.get("avatar_enabled", True)),
+                            avatar_auto_hide=bool(req.get("avatar_auto_hide", True)),
+                            avatar_hide_delay=float(req.get("avatar_hide_delay") if req.get("avatar_hide_delay") is not None else 4.0),
+                            bubble_enabled=bool(req.get("bubble_enabled", True)),
+                            persona_name=str(req.get("persona_name") or "T3-chan"),
+                            job_stop=job_stop,
+                        )
+                    finally:
+                        with state_lock:
+                            if active_job_stop[0] is job_stop:
+                                active_job_stop[0] = None
+                try:
+                    conn.sendall(b'{"ok":true}\n')
+                except OSError:
+                    pass
+                return
+            conn.sendall(b'{"ok":false,"error":"unknown cmd"}\n')
+        except Exception as e:
+            try:
+                conn.sendall((json.dumps({"ok": False, "error": str(e)}) + "\n").encode("utf-8"))
+            except OSError:
+                pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    try:
+        while not daemon_stop.is_set():
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=handle_conn, args=(conn,), daemon=True).start()
+    finally:
+        cancel_active()
+        try:
+            srv.close()
+        except OSError:
+            pass
+        try:
+            os.unlink(TTS_SOCK)
+        except OSError:
+            pass
+    return 0
+
+
 def main() -> int:
     cfg = load_config()
     default_lang = get_setting(cfg, "TTS_LANG", "auto")
@@ -791,8 +1259,20 @@ def main() -> int:
     parser.add_argument("--frames-dir", default="", help="Optional directory to save per-step overlay PNGs in --sequence mode")
     parser.add_argument("--list-voices", action="store_true", help="List presets and built-in Kokoro voices")
     parser.add_argument("--validate-voice", default="", help="Validate a voice name, preset, or blend")
+    parser.add_argument("--daemon", action="store_true", help="Run persistent warm Kokoro TTS daemon on Unix socket")
+    parser.add_argument("--stop", action="store_true", help="Stop any active speech on the warm TTS daemon")
     parser.add_argument("--version", action="version", version=f"t3-chan-tts {VERSION}")
     args = parser.parse_args()
+
+    if args.stop:
+        _send_daemon_cmd({"cmd": "stop"}, timeout=0.5)
+        return 0
+
+    if args.daemon:
+        return run_tts_daemon(
+            default_voice_en=default_voice_en,
+            default_speed=default_speed,
+        )
 
     if args.list_voices:
         names = available_voice_names()

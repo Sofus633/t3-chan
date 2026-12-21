@@ -46,12 +46,19 @@ WHISPER_VAD_MODEL="${XDG_DATA_HOME:-$HOME/.local/share}/t3-chan/whisper.cpp/mode
 WHISPER_LANG="auto"
 # PipeWire microphone node name (empty = system default microphone).
 WHISPER_MIC=""
-# CPU threads for whisper-cli (0 = auto-detect based on CPU cores).
+# CPU threads for whisper-cli / whisper-server (0 = auto-detect based on CPU cores).
 WHISPER_THREADS=0
 WHISPER_AUDIO_CTX=0
+# GPU acceleration for whisper.cpp ("auto" uses GPU if built with HIP/Vulkan/CUDA; "0" forces CPU).
+WHISPER_GPU="auto"
+# Keep whisper-server warm in RAM/VRAM under t3-chan-daemon for lowest-latency STT (1=on, 0=off).
+WHISPER_SERVER_ENABLED=1
+WHISPER_SERVER_PORT=18765
 
 # ── Local Neural Text-to-Speech (Kokoro-82M ONNX) ───────────────────────────
 TTS_ENABLED=1
+# Keep Kokoro-82M warm in RAM under t3-chan-daemon for instant TTS (1=on, 0=off).
+TTS_DAEMON_ENABLED=1
 # "auto" detects English vs French, or lock to "en" or "fr".
 TTS_LANG="en"
 # Built-in presets: anime, anime_kawaii, anime_bright, anime_soft, anime_fr
