@@ -1,0 +1,317 @@
+#!/usr/bin/env python3
+"""Unified supervisor daemon for t3-chan.
+
+Runs all enabled t3-chan background components under a single systemd user
+service (t3-chan.service), with independent crash recovery and clean shutdown:
+  - ptt:       t3-chan-ptt (evdev push-to-talk daemon)
+  - control:   t3-chan-control daemon (Pilot desktop control daemon)
+  - bubble:    t3-chan-bubble (Wayland speech bubble overlay)
+  - draw:      t3-chan-draw (Wayland screen draw overlay)
+  - waifuland: waifuland (Live2D Wayland avatar overlay)
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+
+VERSION = "2.0.0"
+
+ALL_COMPONENTS = ("ptt", "control", "bubble", "draw", "waifuland")
+WAYLAND_COMPONENTS = {"bubble", "draw", "waifuland"}
+
+
+def log(msg: str) -> None:
+    print(f"[t3-chan-daemon] {msg}", flush=True)
+
+
+def default_config_path() -> str:
+    env_cfg = os.environ.get("T3_CHAN_CONFIG")
+    if env_cfg:
+        return env_cfg
+    xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(xdg, "t3-chan", "config")
+
+
+def load_config(path: str) -> dict[str, str]:
+    cfg: dict[str, str] = {}
+    if not os.path.isfile(path):
+        return cfg
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                key = key.strip()
+                val = val.strip()
+                if not key or not key.replace("_", "").isalnum():
+                    continue
+                try:
+                    parts = shlex.split(val, comments=True)
+                    cfg[key] = parts[0] if parts else ""
+                except ValueError:
+                    cfg[key] = val.strip("\"'")
+    except OSError as exc:
+        log(f"warning: could not read config {path}: {exc}")
+    return cfg
+
+
+def is_truthy(val: str | None, default: bool = True) -> bool:
+    if val is None or val == "":
+        return default
+    return val.strip().lower() not in ("0", "false", "no", "off")
+
+
+def resolve_bin(name: str, bin_dirs: list[str]) -> str | None:
+    for d in bin_dirs:
+        if not d:
+            continue
+        cand = os.path.join(d, name)
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return shutil.which(name)
+
+
+def build_plan(
+    cfg: dict[str, str],
+    bin_dirs: list[str],
+    only: set[str] | None,
+    disabled: set[str],
+    has_wayland: bool,
+) -> dict[str, list[str]]:
+    control_on = is_truthy(cfg.get("CONTROL_ENABLED"), True)
+    bubble_on = is_truthy(cfg.get("BUBBLE_ENABLED"), True)
+    avatar_on = is_truthy(cfg.get("AVATAR_ENABLED"), True)
+
+    specs: list[tuple[str, str, list[str], bool]] = [
+        ("ptt", "t3-chan-ptt", [], True),
+        ("control", "t3-chan-control", ["daemon"], control_on),
+        ("bubble", "t3-chan-bubble", [], bubble_on and has_wayland),
+        ("draw", "t3-chan-draw", [], control_on and has_wayland),
+        ("waifuland", "waifuland", [], avatar_on and has_wayland),
+    ]
+
+    plan: dict[str, list[str]] = {}
+    for name, exe, extra_args, enabled in specs:
+        if only is not None and name not in only:
+            continue
+        if name in disabled or not enabled:
+            continue
+        resolved = resolve_bin(exe, bin_dirs)
+        if not resolved:
+            continue
+        plan[name] = [resolved, *extra_args]
+    return plan
+
+
+@dataclass
+class ChildState:
+    name: str
+    cmd: list[str]
+    proc: subprocess.Popen[bytes] | None = None
+    started_at: float = 0.0
+    restart_at: float = 0.0
+    backoff: float = 2.0
+
+
+def terminate_child(child: ChildState, grace: float = 3.0) -> None:
+    proc = child.proc
+    if proc is None or proc.poll() is not None:
+        child.proc = None
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        child.proc = None
+        return
+    except PermissionError:
+        proc.terminate()
+
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            child.proc = None
+            return
+        time.sleep(0.05)
+
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        proc.kill()
+    try:
+        proc.wait(timeout=1.0)
+    except subprocess.TimeoutExpired:
+        pass
+    child.proc = None
+
+
+def spawn_child(child: ChildState) -> None:
+    try:
+        child.proc = subprocess.Popen(child.cmd, start_new_session=True)
+        child.started_at = time.monotonic()
+        child.restart_at = 0.0
+        log(f"started {child.name} (pid={child.proc.pid}): {' '.join(child.cmd)}")
+    except OSError as exc:
+        child.proc = None
+        child.restart_at = time.monotonic() + child.backoff
+        log(f"failed to start {child.name}: {exc}; retrying in {child.backoff:.1f}s")
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        prog="t3-chan-daemon",
+        description="Unified supervisor for all t3-chan background components.",
+    )
+    p.add_argument("--version", action="store_true", help="Print version and exit")
+    p.add_argument("--dry-run", action="store_true", help="Print enabled components and exit")
+    p.add_argument("--config", default="", help="Path to t3-chan config file")
+    p.add_argument("--bin-dir", default="", help="Directory to search for t3-chan binaries first")
+    p.add_argument(
+        "--only",
+        default="",
+        help=f"Comma-separated subset of components ({','.join(ALL_COMPONENTS)})",
+    )
+    for comp in ALL_COMPONENTS:
+        p.add_argument(f"--no-{comp}", action="store_true", help=f"Disable {comp} component")
+    p.add_argument(
+        "--restart-delay",
+        type=float,
+        default=2.0,
+        help="Base restart delay in seconds on unexpected exit (default: 2.0)",
+    )
+    p.add_argument(
+        "--max-restart-delay",
+        type=float,
+        default=30.0,
+        help="Maximum backoff delay in seconds (default: 30.0)",
+    )
+    return p.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    if args.version:
+        print(f"t3-chan-daemon {VERSION}")
+        return 0
+
+    cfg_path = args.config or default_config_path()
+    script_dir = os.path.dirname(os.path.realpath(__file__))
+    bin_dirs: list[str] = []
+    if args.bin_dir:
+        bin_dirs.append(args.bin_dir)
+    if os.environ.get("T3_CHAN_BIN_DIR"):
+        bin_dirs.append(os.environ["T3_CHAN_BIN_DIR"])
+    bin_dirs.append(script_dir)
+
+    only: set[str] | None = None
+    if args.only.strip():
+        only = {c.strip() for c in args.only.split(",") if c.strip()}
+        unknown = only - set(ALL_COMPONENTS)
+        if unknown:
+            print(f"t3-chan-daemon: unknown component(s): {', '.join(sorted(unknown))}", file=sys.stderr)
+            return 2
+
+    disabled = {comp for comp in ALL_COMPONENTS if getattr(args, f"no_{comp}", False)}
+    has_wayland = bool(os.environ.get("WAYLAND_DISPLAY"))
+    base_delay = max(0.1, float(args.restart_delay))
+    max_delay = max(base_delay, float(args.max_restart_delay))
+
+    cfg = load_config(cfg_path)
+    plan = build_plan(cfg, bin_dirs, only, disabled, has_wayland)
+
+    if args.dry_run:
+        if not plan:
+            print("(no components enabled)")
+        else:
+            for name, cmd in plan.items():
+                print(f"{name}: {' '.join(cmd)}")
+        return 0
+
+    if not plan:
+        log("no components enabled or found; exiting")
+        return 1
+
+    stop_requested = False
+    reload_requested = False
+
+    def handle_stop(signum: int, _frame: object) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+        log(f"received signal {signum}; shutting down children")
+
+    def handle_reload(_signum: int, _frame: object) -> None:
+        nonlocal reload_requested
+        reload_requested = True
+
+    signal.signal(signal.SIGTERM, handle_stop)
+    signal.signal(signal.SIGINT, handle_stop)
+    signal.signal(signal.SIGHUP, handle_reload)
+
+    children: dict[str, ChildState] = {
+        name: ChildState(name=name, cmd=cmd, backoff=base_delay)
+        for name, cmd in plan.items()
+    }
+    for child in children.values():
+        spawn_child(child)
+
+    try:
+        while not stop_requested:
+            now = time.monotonic()
+
+            if reload_requested:
+                reload_requested = False
+                log("reloading config (SIGHUP)")
+                new_cfg = load_config(cfg_path)
+                new_plan = build_plan(new_cfg, bin_dirs, only, disabled, bool(os.environ.get("WAYLAND_DISPLAY")))
+                for name in list(children.keys()):
+                    if name not in new_plan:
+                        log(f"stopping disabled component {name}")
+                        terminate_child(children.pop(name))
+                for name, cmd in new_plan.items():
+                    if name not in children:
+                        children[name] = ChildState(name=name, cmd=cmd, backoff=base_delay)
+                        spawn_child(children[name])
+                    elif children[name].cmd != cmd or name == "ptt":
+                        log(f"restarting {name} to apply updated config")
+                        terminate_child(children[name])
+                        children[name].cmd = cmd
+                        children[name].backoff = base_delay
+                        spawn_child(children[name])
+
+            for child in list(children.values()):
+                if child.proc is not None:
+                    rc = child.proc.poll()
+                    if rc is not None:
+                        uptime = now - child.started_at
+                        if uptime >= 30.0:
+                            child.backoff = base_delay
+                        delay = child.backoff
+                        child.backoff = min(max_delay, child.backoff * 2.0)
+                        child.proc = None
+                        child.restart_at = now + delay
+                        log(f"{child.name} exited with code {rc}; restarting in {delay:.1f}s")
+                elif child.restart_at > 0.0 and now >= child.restart_at:
+                    spawn_child(child)
+
+            time.sleep(0.2)
+    finally:
+        for child in children.values():
+            terminate_child(child)
+        log("all children stopped")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

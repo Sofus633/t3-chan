@@ -13,7 +13,7 @@ Then reconfigure (this tree has `CMAKE_SUPPRESS_REGENERATION ON`, so `cmake --bu
 ```bash
 cmake -S /path/to/waifuland -B /path/to/waifuland/build
 cmake --build /path/to/waifuland/build
-systemctl --user restart waifuland.service
+systemctl --user restart t3-chan.service
 ```
 
 On this machine the live binary is `/mnt/games/t3-voice/waifuland/build/bin/waifuland`.

@@ -244,6 +244,7 @@ Compositor keybind tips (swallow mouse thumb buttons): [docs/COMPOSITORS.md](doc
 | Component | Location | Role |
 |---|---|---|
 | `t3-chan` | `bin/t3-chan` | Orchestrator: PipeWire capture, whisper STT, T3 CLI bridge, acks, avatar/bubble IPC |
+| `t3-chan-daemon` | `bin/t3-chan-daemon` | Unified supervisor running PTT, control, overlays, and avatar under `t3-chan.service` |
 | `t3-chan-ptt` | `bin/t3-chan-ptt` | `evdev` push-to-talk daemon + `--probe` |
 | `t3-chan-tts` | `bin/t3-chan-tts` | Kokoro-82M ONNX TTS, `pw-play`, lip-sync, word-synced captions |
 | `t3-chan-bubble` | `bubble/t3-chan-bubble.c` | Wayland layer-shell speech bubble (Cairo/Pango) |
@@ -258,7 +259,7 @@ Compositor keybind tips (swallow mouse thumb buttons): [docs/COMPOSITORS.md](doc
 - **C**: Wayland speech bubble (`wayland-client`, `wlr-layer-shell`, Cairo, Pango)
 - **Audio**: PipeWire (`pw-record` / `pw-play`), FFmpeg
 - **Models** (downloaded at install): whisper.cpp GGML, Kokoro-82M ONNX, optional Live2D Cubism SDK via Waifuland
-- **systemd**: optional user units for PTT, bubble, control, Waifuland
+- **systemd**: single unified user service (`t3-chan.service`) supervising PTT, control, bubble, draw, and Waifuland
 
 ---
 
