@@ -28,8 +28,11 @@
 #define MAX_CMD 8192
 #define TILE_SIZE 20
 #define MAX_GROUPS 32
-#define MAX_MENU_ITEMS 20
-#define MAX_MODELS 16
+#define MAX_MENU_ITEMS 260
+#define MAX_MODELS 256
+#define MENU_MAX_HEIGHT 460
+#define MENU_SCROLLBAR_W 5
+#define MENU_SCROLLBAR_PAD 5
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -133,10 +136,16 @@ typedef struct {
     int menu_y;
     int menu_w;
     int menu_h;
+    int menu_pinned_count;
+    int menu_scroll_top;
+    int menu_scroll_h;
+    int menu_scroll_y;
+    int menu_max_scroll;
+    int axis_discrete;
     MenuItem menu_items[MAX_MENU_ITEMS];
     int menu_count;
     int menu_hover;
-    char models_overlay[8192];
+    char models_overlay[32768];
     char current_model_key[128];
     char current_model_label[96];
 
@@ -294,7 +303,7 @@ static void hide_speech_bubbles(App *app) {
 }
 
 static void fetch_models(App *app) {
-    char reply[16384];
+    char reply[32768];
     if (!control_rpc(app, "{\"op\":\"list_models\",\"format\":\"overlay\"}", reply, sizeof(reply))) return;
     json_string_after(reply, "overlay", app->models_overlay, sizeof(app->models_overlay));
     const char *cur = strstr(reply, "\"current\"");
@@ -819,6 +828,87 @@ static void draw_hidden_pill(App *app, cairo_t *cr, int w) {
     cairo_restore(cr);
 }
 
+static void draw_menu_item_row(App *app, cairo_t *cr, int i, double mx, double row_w) {
+    const MenuItem *it = &app->menu_items[i];
+    double iy = (double)it->y;
+    double ih = (double)it->h;
+
+    /* Subtle divider before first destructive item */
+    if (i > 0 && it->destructive && !app->menu_items[i - 1].destructive) {
+        cairo_set_line_width(cr, 1.0);
+        cairo_set_source_rgba(cr, 0.580, 0.639, 0.722, 0.16);
+        cairo_move_to(cr, mx + 12, iy - 3.5);
+        cairo_line_to(cr, mx + row_w - 6, iy - 3.5);
+        cairo_stroke(cr);
+    }
+
+    /* Hover pill */
+    if (app->menu_hover == i) {
+        cairo_rounded_rect(cr, mx + 6, iy, row_w - 12, ih, 8.0);
+        if (it->destructive) {
+            cairo_set_source_rgba(cr, 0.957, 0.247, 0.369, 0.24);
+            cairo_fill_preserve(cr);
+            cairo_set_line_width(cr, 1.0);
+            cairo_set_source_rgba(cr, 0.984, 0.443, 0.522, 0.45);
+            cairo_stroke(cr);
+        } else {
+            cairo_set_source_rgba(cr, 0.545, 0.361, 0.965, 0.26);
+            cairo_fill_preserve(cr);
+            cairo_set_line_width(cr, 1.0);
+            cairo_set_source_rgba(cr, 0.655, 0.545, 0.980, 0.45);
+            cairo_stroke(cr);
+        }
+    }
+
+    double icon_cx = mx + 24.0;
+    double icon_cy = iy + ih * 0.5;
+    if (it->action == ACT_HIDE) {
+        cairo_set_source_rgba(cr, 0.886, 0.910, 0.941, 0.95);
+        draw_eye_icon(cr, icon_cx, icon_cy, true);
+    } else if (it->action == ACT_SHOW) {
+        cairo_set_source_rgba(cr, 0.769, 0.710, 0.992, 0.98);
+        draw_eye_icon(cr, icon_cx, icon_cy, false);
+    } else if (it->action == ACT_MODELS_MENU || it->action == ACT_SET_MODEL) {
+        cairo_set_source_rgba(cr, 0.769, 0.710, 0.992, 0.98);
+        draw_model_icon(cr, icon_cx, icon_cy);
+    } else if (it->action == ACT_MENU_BACK) {
+        cairo_set_source_rgba(cr, 0.886, 0.910, 0.941, 0.95);
+        draw_back_icon(cr, icon_cx, icon_cy);
+    } else {
+        cairo_set_source_rgba(cr, 0.984, 0.443, 0.522, 0.98);
+        draw_trash_icon(cr, icon_cx, icon_cy);
+    }
+
+    cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+    cairo_set_font_size(cr, 13.0);
+    if (it->destructive) {
+        if (app->menu_hover == i)
+            cairo_set_source_rgba(cr, 1.0, 0.78, 0.81, 1.0);
+        else
+            cairo_set_source_rgba(cr, 0.992, 0.643, 0.686, 0.96);
+    } else {
+        cairo_set_source_rgba(cr, 0.973, 0.980, 0.988, 0.96);
+    }
+    cairo_text_extents_t ext;
+    cairo_text_extents(cr, it->label, &ext);
+    double tx = mx + 41.0;
+    double ty = iy + (ih - ext.height) * 0.5 - ext.y_bearing;
+    cairo_move_to(cr, tx, ty);
+    cairo_show_text(cr, it->label);
+
+    if (it->action == ACT_SET_MODEL) {
+        char key[160];
+        if (it->provider[0])
+            snprintf(key, sizeof(key), "%s/%s", it->provider, it->model);
+        else
+            snprintf(key, sizeof(key), "default");
+        if (app->current_model_key[0] && strcmp(key, app->current_model_key) == 0) {
+            cairo_set_source_rgba(cr, 0.769, 0.710, 0.992, 0.98);
+            draw_check_icon(cr, mx + row_w - 18.0, iy + ih * 0.5);
+        }
+    }
+}
+
 static void draw_context_menu(App *app, cairo_t *cr) {
     if (!app->menu_open || app->menu_count <= 0) return;
 
@@ -826,6 +916,8 @@ static void draw_context_menu(App *app, cairo_t *cr) {
     double my = (double)app->menu_y;
     double mw = (double)app->menu_w;
     double mh = (double)app->menu_h;
+    bool scrollable = (app->menu_max_scroll > 0);
+    double row_w = scrollable ? (mw - (double)(MENU_SCROLLBAR_W + MENU_SCROLLBAR_PAD)) : mw;
 
     cairo_save(cr);
     /* Layered soft drop shadow */
@@ -844,87 +936,60 @@ static void draw_context_menu(App *app, cairo_t *cr) {
     cairo_set_source_rgba(cr, 0.580, 0.639, 0.722, 0.30);
     cairo_stroke(cr);
 
-    /* Menu items */
-    for (int i = 0; i < app->menu_count; i++) {
-        const MenuItem *it = &app->menu_items[i];
-        double iy = (double)it->y;
-        double ih = (double)it->h;
-
-        /* Subtle divider before first destructive item */
-        if (i > 0 && it->destructive && !app->menu_items[i - 1].destructive) {
-            cairo_set_line_width(cr, 1.0);
-            cairo_set_source_rgba(cr, 0.580, 0.639, 0.722, 0.16);
-            cairo_move_to(cr, mx + 12, iy - 3.5);
-            cairo_line_to(cr, mx + mw - 12, iy - 3.5);
-            cairo_stroke(cr);
-        }
-
-        /* Hover pill */
-        if (app->menu_hover == i) {
-            cairo_rounded_rect(cr, mx + 6, iy, mw - 12, ih, 8.0);
-            if (it->destructive) {
-                cairo_set_source_rgba(cr, 0.957, 0.247, 0.369, 0.24);
-                cairo_fill_preserve(cr);
-                cairo_set_line_width(cr, 1.0);
-                cairo_set_source_rgba(cr, 0.984, 0.443, 0.522, 0.45);
-                cairo_stroke(cr);
-            } else {
-                cairo_set_source_rgba(cr, 0.545, 0.361, 0.965, 0.26);
-                cairo_fill_preserve(cr);
-                cairo_set_line_width(cr, 1.0);
-                cairo_set_source_rgba(cr, 0.655, 0.545, 0.980, 0.45);
-                cairo_stroke(cr);
-            }
-        }
-
-        double icon_cx = mx + 24.0;
-        double icon_cy = iy + ih * 0.5;
-        if (it->action == ACT_HIDE) {
-            cairo_set_source_rgba(cr, 0.886, 0.910, 0.941, 0.95);
-            draw_eye_icon(cr, icon_cx, icon_cy, true);
-        } else if (it->action == ACT_SHOW) {
-            cairo_set_source_rgba(cr, 0.769, 0.710, 0.992, 0.98);
-            draw_eye_icon(cr, icon_cx, icon_cy, false);
-        } else if (it->action == ACT_MODELS_MENU || it->action == ACT_SET_MODEL) {
-            cairo_set_source_rgba(cr, 0.769, 0.710, 0.992, 0.98);
-            draw_model_icon(cr, icon_cx, icon_cy);
-        } else if (it->action == ACT_MENU_BACK) {
-            cairo_set_source_rgba(cr, 0.886, 0.910, 0.941, 0.95);
-            draw_back_icon(cr, icon_cx, icon_cy);
-        } else {
-            cairo_set_source_rgba(cr, 0.984, 0.443, 0.522, 0.98);
-            draw_trash_icon(cr, icon_cx, icon_cy);
-        }
-
-        cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
-        cairo_set_font_size(cr, 13.0);
-        if (it->destructive) {
-            if (app->menu_hover == i)
-                cairo_set_source_rgba(cr, 1.0, 0.78, 0.81, 1.0);
-            else
-                cairo_set_source_rgba(cr, 0.992, 0.643, 0.686, 0.96);
-        } else {
-            cairo_set_source_rgba(cr, 0.973, 0.980, 0.988, 0.96);
-        }
-        cairo_text_extents_t ext;
-        cairo_text_extents(cr, it->label, &ext);
-        double tx = mx + 41.0;
-        double ty = iy + (ih - ext.height) * 0.5 - ext.y_bearing;
-        cairo_move_to(cr, tx, ty);
-        cairo_show_text(cr, it->label);
-
-        if (it->action == ACT_SET_MODEL) {
-            char key[160];
-            if (it->provider[0])
-                snprintf(key, sizeof(key), "%s/%s", it->provider, it->model);
-            else
-                snprintf(key, sizeof(key), "default");
-            if (app->current_model_key[0] && strcmp(key, app->current_model_key) == 0) {
-                cairo_set_source_rgba(cr, 0.769, 0.710, 0.992, 0.98);
-                draw_check_icon(cr, mx + mw - 18.0, iy + ih * 0.5);
-            }
-        }
+    /* Pinned header items (e.g. Back button in scrollable model picker) */
+    for (int i = 0; i < app->menu_pinned_count && i < app->menu_count; i++) {
+        draw_menu_item_row(app, cr, i, mx, mw);
     }
+    if (app->menu_pinned_count > 0 && app->menu_pinned_count < app->menu_count) {
+        double div_y = (double)app->menu_scroll_top - 3.5;
+        cairo_set_line_width(cr, 1.0);
+        cairo_set_source_rgba(cr, 0.580, 0.639, 0.722, 0.20);
+        cairo_move_to(cr, mx + 10, div_y);
+        cairo_line_to(cr, mx + mw - 10, div_y);
+        cairo_stroke(cr);
+    }
+
+    /* Scrollable items */
+    cairo_save(cr);
+    if (scrollable) {
+        cairo_rectangle(cr, mx + 1.0, (double)app->menu_scroll_top,
+                        mw - 2.0, (double)app->menu_scroll_h);
+        cairo_clip(cr);
+        cairo_translate(cr, 0.0, -(double)app->menu_scroll_y);
+    }
+
+    int vis_top = app->menu_scroll_top + app->menu_scroll_y - 40;
+    int vis_bot = app->menu_scroll_top + app->menu_scroll_y + app->menu_scroll_h + 40;
+    for (int i = app->menu_pinned_count; i < app->menu_count; i++) {
+        const MenuItem *it = &app->menu_items[i];
+        if (scrollable && (it->y + it->h < vis_top || it->y > vis_bot)) continue;
+        draw_menu_item_row(app, cr, i, mx, row_w);
+    }
+    cairo_restore(cr);
+
+    /* Scrollbar track + thumb */
+    if (scrollable) {
+        double track_x = mx + mw - (double)(MENU_SCROLLBAR_PAD + MENU_SCROLLBAR_W);
+        double track_y = (double)app->menu_scroll_top + 2.0;
+        double track_h = (double)app->menu_scroll_h - 4.0;
+        if (track_h < 24.0) track_h = 24.0;
+        cairo_rounded_rect(cr, track_x, track_y, (double)MENU_SCROLLBAR_W, track_h,
+                           (double)MENU_SCROLLBAR_W * 0.5);
+        cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.08);
+        cairo_fill(cr);
+
+        double content_h = (double)(app->menu_scroll_h + app->menu_max_scroll);
+        double thumb_h = track_h * ((double)app->menu_scroll_h / content_h);
+        if (thumb_h < 26.0) thumb_h = 26.0;
+        if (thumb_h > track_h) thumb_h = track_h;
+        double progress = (double)app->menu_scroll_y / (double)app->menu_max_scroll;
+        double thumb_y = track_y + (track_h - thumb_h) * progress;
+        cairo_rounded_rect(cr, track_x, thumb_y, (double)MENU_SCROLLBAR_W, thumb_h,
+                           (double)MENU_SCROLLBAR_W * 0.5);
+        cairo_set_source_rgba(cr, 0.68, 0.62, 1.0, 0.62);
+        cairo_fill(cr);
+    }
+
     cairo_restore(cr);
 }
 
@@ -1057,8 +1122,25 @@ static int find_group_at(App *app, double px, double py, int w, int h) {
 static int menu_item_at(App *app, double px, double py) {
     if (!app->menu_open) return -1;
     if (px < app->menu_x + 6 || px > app->menu_x + app->menu_w - 6) return -1;
-    for (int i = 0; i < app->menu_count; i++) {
+
+    for (int i = 0; i < app->menu_pinned_count && i < app->menu_count; i++) {
         if (py >= app->menu_items[i].y && py <= app->menu_items[i].y + app->menu_items[i].h) {
+            return i;
+        }
+    }
+
+    if (app->menu_max_scroll > 0) {
+        if (px > app->menu_x + app->menu_w - (MENU_SCROLLBAR_W + MENU_SCROLLBAR_PAD * 2)) {
+            return -1;
+        }
+        if (py < app->menu_scroll_top || py > app->menu_scroll_top + app->menu_scroll_h) {
+            return -1;
+        }
+    }
+
+    double content_py = py + (double)app->menu_scroll_y;
+    for (int i = app->menu_pinned_count; i < app->menu_count; i++) {
+        if (content_py >= app->menu_items[i].y && content_py <= app->menu_items[i].y + app->menu_items[i].h) {
             return i;
         }
     }
@@ -1083,7 +1165,7 @@ static void add_model_menu_items(App *app) {
         back->destructive = false;
     }
 
-    char copy[8192];
+    char copy[32768];
     snprintf(copy, sizeof(copy), "%s", app->models_overlay);
     char *saveptr = NULL;
     char *tok = strtok_r(copy, "|", &saveptr);
@@ -1226,21 +1308,40 @@ static void open_context_menu(App *app, double px, double py) {
     cairo_destroy(tmp_cr);
     cairo_surface_destroy(tmp_s);
 
-    int mw = max_text_w + 58;
+    int mw = max_text_w + 62;
     if (mw < 194) mw = 194;
-    if (mw > 320) mw = 320;
+    if (mw > 340) mw = 340;
 
     int item_h = 34;
     int pad_top = 7;
-    int cur_y = pad_top;
-    for (int i = 0; i < app->menu_count; i++) {
-        if (i > 0 && app->menu_items[i].destructive && !app->menu_items[i - 1].destructive) {
-            cur_y += 7;
+    int pad_bot = 6;
+    int max_mh = h - 24;
+    if (max_mh > MENU_MAX_HEIGHT) max_mh = MENU_MAX_HEIGHT;
+    if (max_mh < 160) max_mh = 160;
+
+    int pinned_count = (app->menu_models && app->menu_count > 1) ? 1 : 0;
+    int pinned_h = 0;
+    for (int i = 0; i < pinned_count; i++) {
+        app->menu_items[i].h = item_h;
+        pinned_h += item_h + 2;
+    }
+    int divider_h = (pinned_count > 0) ? 7 : 0;
+
+    int scroll_content_h = 0;
+    for (int i = pinned_count; i < app->menu_count; i++) {
+        if (i > pinned_count && app->menu_items[i].destructive && !app->menu_items[i - 1].destructive) {
+            scroll_content_h += 7;
         }
         app->menu_items[i].h = item_h;
-        cur_y += item_h + 2;
+        scroll_content_h += item_h + 2;
     }
-    int mh = cur_y + 5;
+
+    int full_mh = pad_top + pinned_h + divider_h + scroll_content_h + pad_bot;
+    bool scrollable = (full_mh > max_mh && scroll_content_h > 0);
+    int mh = scrollable ? max_mh : full_mh;
+    if (scrollable) {
+        mw += MENU_SCROLLBAR_W + MENU_SCROLLBAR_PAD * 2;
+    }
 
     int mx = (int)lround(px) + 4;
     int my = (int)lround(py) + 4;
@@ -1253,14 +1354,47 @@ static void open_context_menu(App *app, double px, double py) {
     app->menu_y = my;
     app->menu_w = mw;
     app->menu_h = mh;
+    app->menu_pinned_count = pinned_count;
+    app->menu_scroll_top = my + pad_top + pinned_h + divider_h;
+    app->menu_scroll_h = mh - pad_top - pinned_h - divider_h - pad_bot;
+    if (app->menu_scroll_h < item_h) app->menu_scroll_h = item_h;
+    app->menu_max_scroll = scrollable ? (scroll_content_h - app->menu_scroll_h) : 0;
+    if (app->menu_max_scroll < 0) app->menu_max_scroll = 0;
+    app->menu_scroll_y = 0;
 
-    cur_y = my + pad_top;
-    for (int i = 0; i < app->menu_count; i++) {
-        if (i > 0 && app->menu_items[i].destructive && !app->menu_items[i - 1].destructive) {
+    int cur_y = my + pad_top;
+    for (int i = 0; i < pinned_count; i++) {
+        app->menu_items[i].y = cur_y;
+        cur_y += item_h + 2;
+    }
+    cur_y = app->menu_scroll_top;
+    for (int i = pinned_count; i < app->menu_count; i++) {
+        if (i > pinned_count && app->menu_items[i].destructive && !app->menu_items[i - 1].destructive) {
             cur_y += 7;
         }
         app->menu_items[i].y = cur_y;
         cur_y += item_h + 2;
+    }
+
+    /* Center currently active model in viewport if scrollable */
+    if (app->menu_models && app->menu_max_scroll > 0 && app->current_model_key[0]) {
+        for (int i = pinned_count; i < app->menu_count; i++) {
+            const MenuItem *it = &app->menu_items[i];
+            if (it->action != ACT_SET_MODEL) continue;
+            char key[160];
+            if (it->provider[0])
+                snprintf(key, sizeof(key), "%s/%s", it->provider, it->model);
+            else
+                snprintf(key, sizeof(key), "default");
+            if (strcmp(key, app->current_model_key) == 0) {
+                int item_center = it->y + it->h / 2;
+                int desired = item_center - (app->menu_scroll_top + app->menu_scroll_h / 2);
+                if (desired < 0) desired = 0;
+                if (desired > app->menu_max_scroll) desired = app->menu_max_scroll;
+                app->menu_scroll_y = desired;
+                break;
+            }
+        }
     }
 
     app->menu_open = true;
@@ -1479,12 +1613,43 @@ static void pointer_button(void *data, struct wl_pointer *ptr, uint32_t serial,
 }
 
 static void pointer_axis(void *data, struct wl_pointer *ptr, uint32_t t, uint32_t a, wl_fixed_t v) {
-    (void)data; (void)ptr; (void)t; (void)a; (void)v;
+    (void)ptr; (void)t;
+    App *app = (App *)data;
+    if (a != WL_POINTER_AXIS_VERTICAL_SCROLL) return;
+    if (!app->menu_open || app->menu_max_scroll <= 0) {
+        app->axis_discrete = 0;
+        return;
+    }
+    int delta = 0;
+    if (app->axis_discrete != 0) {
+        delta = app->axis_discrete * 72;
+        app->axis_discrete = 0;
+    } else {
+        double dv = wl_fixed_to_double(v);
+        if (dv != 0.0) delta = (int)lround(dv * 4.5);
+    }
+    if (delta == 0) return;
+
+    int next = app->menu_scroll_y + delta;
+    if (next < 0) next = 0;
+    if (next > app->menu_max_scroll) next = app->menu_max_scroll;
+    if (next != app->menu_scroll_y) {
+        app->menu_scroll_y = next;
+        app->menu_hover = menu_item_at(app, app->pointer_x, app->pointer_y);
+        update_cursor(app, app->menu_hover >= 0 ? 1 : 0);
+        render_frame(app);
+    }
 }
 static void pointer_frame(void *data, struct wl_pointer *ptr) { (void)data; (void)ptr; }
 static void pointer_axis_source(void *data, struct wl_pointer *ptr, uint32_t s) { (void)data; (void)ptr; (void)s; }
 static void pointer_axis_stop(void *data, struct wl_pointer *ptr, uint32_t t, uint32_t a) { (void)data; (void)ptr; (void)t; (void)a; }
-static void pointer_axis_discrete(void *data, struct wl_pointer *ptr, uint32_t a, int32_t d) { (void)data; (void)ptr; (void)a; (void)d; }
+static void pointer_axis_discrete(void *data, struct wl_pointer *ptr, uint32_t a, int32_t d) {
+    (void)ptr;
+    App *app = (App *)data;
+    if (a == WL_POINTER_AXIS_VERTICAL_SCROLL) {
+        app->axis_discrete = d;
+    }
+}
 
 static const struct wl_pointer_listener pointer_listener = {
     .enter = pointer_enter,

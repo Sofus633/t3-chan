@@ -30,6 +30,10 @@ constexpr float kSubmenuGap = 4.0f;
 constexpr float kShadowPad = 14.0f;
 constexpr float kMainMinWidth = 186.0f;
 constexpr float kSubMinWidth = 148.0f;
+constexpr float kMaxPanelHeight = 460.0f;
+constexpr float kScrollbarWidth = 5.0f;
+constexpr float kScrollbarPad = 5.0f;
+constexpr float kScrollStep = kItemHeight * 2.5f;
 
 const char* kVertShaderSrc =
     "#version 120\n"
@@ -283,7 +287,8 @@ void LAppContextMenu::LayoutPanel(const std::vector<ContextMenuItem>& items,
                                   float anchorX, float anchorY,
                                   float minWidth,
                                   Rect& outRect,
-                                  std::vector<Rect>& outItemRects) const
+                                  std::vector<Rect>& outItemRects,
+                                  float& outContentH) const
 {
     bool showChecks = HasAnyCheckedItem(items);
     float leftPad = showChecks ? kItemCheckPadLeft : kItemTextPadLeft;
@@ -306,8 +311,13 @@ void LAppContextMenu::LayoutPanel(const std::vector<ContextMenuItem>& items,
         totalH += kItemHeight;
     }
 
-    float panelW = std::ceil(maxContentW + kMenuPadX * 2.0f);
-    float panelH = std::ceil(totalH);
+    float maxH = std::max(120.0f, std::min(kMaxPanelHeight, static_cast<float>(_logicalH) - kScreenMargin * 2.0f));
+    float contentH = std::ceil(totalH);
+    bool scrollable = (contentH > maxH + 0.5f);
+    float scrollReserve = scrollable ? (kScrollbarWidth + kScrollbarPad * 2.0f) : 0.0f;
+
+    float panelW = std::ceil(maxContentW + kMenuPadX * 2.0f + scrollReserve);
+    float panelH = scrollable ? std::floor(maxH) : contentH;
 
     float px = anchorX;
     float py = anchorY;
@@ -325,22 +335,53 @@ void LAppContextMenu::LayoutPanel(const std::vector<ContextMenuItem>& items,
     if (py < kScreenMargin) py = kScreenMargin;
 
     outRect = { px, py, panelW, panelH };
+    outContentH = contentH;
     outItemRects.clear();
     outItemRects.reserve(items.size());
 
+    float itemW = panelW - kMenuPadX * 2.0f - (scrollable ? (kScrollbarWidth + kScrollbarPad) : 0.0f);
     float curY = py + kMenuPadY;
     for (size_t i = 0; i < items.size(); ++i)
     {
         float ih = items[i].isSeparator ? kSepHeight : kItemHeight;
-        outItemRects.push_back({ px + kMenuPadX, curY, panelW - kMenuPadX * 2.0f, ih });
+        outItemRects.push_back({ px + kMenuPadX, curY, itemW, ih });
         curY += ih;
     }
+}
+
+int LAppContextMenu::HitTestPanel(const Rect& panelRect,
+                                  float contentH,
+                                  float scrollY,
+                                  const std::vector<ContextMenuItem>& items,
+                                  const std::vector<Rect>& itemRects,
+                                  float lx, float ly) const
+{
+    if (!panelRect.Contains(lx, ly)) return -1;
+    if (ly < panelRect.y + kMenuPadY || ly > panelRect.y + panelRect.h - kMenuPadY) return -1;
+
+    bool scrollable = (contentH > panelRect.h + 0.5f);
+    if (scrollable && lx > panelRect.x + panelRect.w - (kScrollbarWidth + kScrollbarPad * 2.0f))
+    {
+        return -1;
+    }
+
+    float contentLy = ly + scrollY;
+    for (size_t i = 0; i < itemRects.size(); ++i)
+    {
+        if (!items[i].isSeparator && items[i].enabled && itemRects[i].Contains(lx, contentLy))
+        {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
 }
 
 void LAppContextMenu::LayoutSubmenu()
 {
     _subRect = {};
     _subItemRects.clear();
+    _subContentH = 0.0f;
+    _subScrollY = 0.0f;
     _hoveredSubIdx = -1;
 
     if (_openSubmenuIdx < 0 || _openSubmenuIdx >= static_cast<int>(_items.size()))
@@ -361,16 +402,33 @@ void LAppContextMenu::LayoutSubmenu()
     // Measure submenu width first to decide right vs left placement
     Rect tmpRect;
     std::vector<Rect> tmpItemRects;
-    LayoutPanel(parent.children, 0.0f, 0.0f, kSubMinWidth, tmpRect, tmpItemRects);
+    float tmpContentH = 0.0f;
+    LayoutPanel(parent.children, 0.0f, 0.0f, kSubMinWidth, tmpRect, tmpItemRects, tmpContentH);
 
     float desiredX = _mainRect.x + _mainRect.w + kSubmenuGap;
     if (desiredX + tmpRect.w > static_cast<float>(_logicalW) - kScreenMargin)
     {
         desiredX = _mainRect.x - tmpRect.w - kSubmenuGap;
     }
-    float desiredY = parentRect.y - kMenuPadY;
+    float desiredY = parentRect.y - _mainScrollY - kMenuPadY;
 
-    LayoutPanel(parent.children, desiredX, desiredY, kSubMinWidth, _subRect, _subItemRects);
+    LayoutPanel(parent.children, desiredX, desiredY, kSubMinWidth, _subRect, _subItemRects, _subContentH);
+
+    // Center the currently checked item in the viewport if the submenu scrolls
+    float maxScroll = std::max(0.0f, _subContentH - _subRect.h);
+    if (maxScroll > 0.5f)
+    {
+        for (size_t i = 0; i < parent.children.size(); ++i)
+        {
+            if (parent.children[i].isChecked)
+            {
+                float itemCenter = _subItemRects[i].y + _subItemRects[i].h * 0.5f;
+                float desiredScroll = itemCenter - (_subRect.y + _subRect.h * 0.5f);
+                _subScrollY = std::max(0.0f, std::min(maxScroll, desiredScroll));
+                break;
+            }
+        }
+    }
 }
 
 void LAppContextMenu::Open(float bufX, float bufY, int logicalW, int logicalH, double scale)
@@ -386,10 +444,14 @@ void LAppContextMenu::Open(float bufX, float bufY, int logicalW, int logicalH, d
     _hoveredMainIdx = -1;
     _openSubmenuIdx = -1;
     _hoveredSubIdx = -1;
+    _mainContentH = 0.0f;
+    _mainScrollY = 0.0f;
     _subRect = {};
     _subItemRects.clear();
+    _subContentH = 0.0f;
+    _subScrollY = 0.0f;
 
-    LayoutPanel(_items, lx, ly, kMainMinWidth, _mainRect, _mainItemRects);
+    LayoutPanel(_items, lx, ly, kMainMinWidth, _mainRect, _mainItemRects, _mainContentH);
 
     _isOpen = true;
     _dirty = true;
@@ -403,6 +465,8 @@ void LAppContextMenu::Close()
     _hoveredMainIdx = -1;
     _openSubmenuIdx = -1;
     _hoveredSubIdx = -1;
+    _mainScrollY = 0.0f;
+    _subScrollY = 0.0f;
 }
 
 void LAppContextMenu::OnPointerMove(float bufX, float bufY)
@@ -420,29 +484,14 @@ void LAppContextMenu::OnPointerMove(float bufX, float bufY)
     if (_openSubmenuIdx >= 0 && _subRect.Contains(lx, ly))
     {
         _hoveredMainIdx = _openSubmenuIdx;
-        _hoveredSubIdx = -1;
-        const std::vector<ContextMenuItem>& children = _items[_openSubmenuIdx].children;
-        for (size_t i = 0; i < _subItemRects.size(); ++i)
-        {
-            if (!children[i].isSeparator && children[i].enabled && _subItemRects[i].Contains(lx, ly))
-            {
-                _hoveredSubIdx = static_cast<int>(i);
-                break;
-            }
-        }
+        _hoveredSubIdx = HitTestPanel(_subRect, _subContentH, _subScrollY,
+                                      _items[_openSubmenuIdx].children, _subItemRects, lx, ly);
     }
     else if (_mainRect.Contains(lx, ly))
     {
         _hoveredSubIdx = -1;
-        _hoveredMainIdx = -1;
-        for (size_t i = 0; i < _mainItemRects.size(); ++i)
-        {
-            if (!_items[i].isSeparator && _items[i].enabled && _mainItemRects[i].Contains(lx, ly))
-            {
-                _hoveredMainIdx = static_cast<int>(i);
-                break;
-            }
-        }
+        _hoveredMainIdx = HitTestPanel(_mainRect, _mainContentH, _mainScrollY,
+                                       _items, _mainItemRects, lx, ly);
 
         if (_hoveredMainIdx >= 0 && !_items[_hoveredMainIdx].children.empty())
         {
@@ -458,6 +507,8 @@ void LAppContextMenu::OnPointerMove(float bufX, float bufY)
             _openSubmenuIdx = -1;
             _subRect = {};
             _subItemRects.clear();
+            _subContentH = 0.0f;
+            _subScrollY = 0.0f;
         }
     }
     else
@@ -468,10 +519,11 @@ void LAppContextMenu::OnPointerMove(float bufX, float bufY)
         if (_openSubmenuIdx >= 0)
         {
             const Rect& pr = _mainItemRects[_openSubmenuIdx];
+            float prY = pr.y - _mainScrollY;
             float minX = std::min(_mainRect.x + _mainRect.w, _subRect.x + _subRect.w);
             float maxX = std::max(_mainRect.x, _subRect.x);
-            float minY = std::min(pr.y, _subRect.y);
-            float maxY = std::max(pr.y + pr.h, _subRect.y + _subRect.h);
+            float minY = std::min(prY, _subRect.y);
+            float maxY = std::max(prY + pr.h, _subRect.y + _subRect.h);
             if (lx >= minX - 2.0f && lx <= maxX + 2.0f && ly >= minY && ly <= maxY)
             {
                 inBridge = true;
@@ -496,6 +548,49 @@ void LAppContextMenu::OnPointerMove(float bufX, float bufY)
     }
 }
 
+bool LAppContextMenu::OnScroll(double xoffset, double yoffset, float bufX, float bufY)
+{
+    (void)xoffset;
+    if (!_isOpen) return false;
+    if (std::fabs(yoffset) < 1e-6) return true;
+
+    float lx = static_cast<float>(bufX / _scale);
+    float ly = static_cast<float>(bufY / _scale);
+
+    // Wayland/LAppWayland passes yoffset < 0 for wheel down, > 0 for wheel up.
+    float delta = static_cast<float>(-yoffset * kScrollStep);
+
+    float subMaxScroll = (_openSubmenuIdx >= 0) ? std::max(0.0f, _subContentH - _subRect.h) : 0.0f;
+    float mainMaxScroll = std::max(0.0f, _mainContentH - _mainRect.h);
+
+    bool scrolled = false;
+    if (subMaxScroll > 0.5f && (_subRect.Contains(lx, ly) || mainMaxScroll <= 0.5f))
+    {
+        float next = std::max(0.0f, std::min(subMaxScroll, _subScrollY + delta));
+        if (std::fabs(next - _subScrollY) > 0.25f)
+        {
+            _subScrollY = next;
+            scrolled = true;
+        }
+    }
+    else if (mainMaxScroll > 0.5f && _mainRect.Contains(lx, ly))
+    {
+        float next = std::max(0.0f, std::min(mainMaxScroll, _mainScrollY + delta));
+        if (std::fabs(next - _mainScrollY) > 0.25f)
+        {
+            _mainScrollY = next;
+            scrolled = true;
+        }
+    }
+
+    if (scrolled)
+    {
+        _dirty = true;
+        OnPointerMove(bufX, bufY);
+    }
+    return true;
+}
+
 bool LAppContextMenu::OnMouseButton(int button, int action, float bufX, float bufY)
 {
     if (!_isOpen) return false;
@@ -512,15 +607,13 @@ bool LAppContextMenu::OnMouseButton(int button, int action, float bufX, float bu
         if (_openSubmenuIdx >= 0 && _subRect.Contains(lx, ly))
         {
             const std::vector<ContextMenuItem>& children = _items[_openSubmenuIdx].children;
-            for (size_t i = 0; i < _subItemRects.size(); ++i)
+            int hit = HitTestPanel(_subRect, _subContentH, _subScrollY, children, _subItemRects, lx, ly);
+            if (hit >= 0)
             {
-                if (!children[i].isSeparator && children[i].enabled && _subItemRects[i].Contains(lx, ly))
-                {
-                    std::function<void()> cb = children[i].onSelect;
-                    Close();
-                    if (cb) cb();
-                    return true;
-                }
+                std::function<void()> cb = children[hit].onSelect;
+                Close();
+                if (cb) cb();
+                return true;
             }
             return true;
         }
@@ -528,31 +621,31 @@ bool LAppContextMenu::OnMouseButton(int button, int action, float bufX, float bu
         // Left click inside main menu
         if (_mainRect.Contains(lx, ly))
         {
-            for (size_t i = 0; i < _mainItemRects.size(); ++i)
+            int hit = HitTestPanel(_mainRect, _mainContentH, _mainScrollY, _items, _mainItemRects, lx, ly);
+            if (hit >= 0)
             {
-                if (!_items[i].isSeparator && _items[i].enabled && _mainItemRects[i].Contains(lx, ly))
+                if (!_items[hit].children.empty())
                 {
-                    if (!_items[i].children.empty())
+                    if (_openSubmenuIdx == hit)
                     {
-                        if (_openSubmenuIdx == static_cast<int>(i))
-                        {
-                            _openSubmenuIdx = -1;
-                            _subRect = {};
-                            _subItemRects.clear();
-                        }
-                        else
-                        {
-                            _openSubmenuIdx = static_cast<int>(i);
-                            LayoutSubmenu();
-                        }
-                        _dirty = true;
-                        return true;
+                        _openSubmenuIdx = -1;
+                        _subRect = {};
+                        _subItemRects.clear();
+                        _subContentH = 0.0f;
+                        _subScrollY = 0.0f;
                     }
-                    std::function<void()> cb = _items[i].onSelect;
-                    Close();
-                    if (cb) cb();
+                    else
+                    {
+                        _openSubmenuIdx = hit;
+                        LayoutSubmenu();
+                    }
+                    _dirty = true;
                     return true;
                 }
+                std::function<void()> cb = _items[hit].onSelect;
+                Close();
+                if (cb) cb();
+                return true;
             }
             return true;
         }
@@ -573,6 +666,8 @@ bool LAppContextMenu::OnMouseButton(int button, int action, float bufX, float bu
 
 void LAppContextMenu::DrawPanel(void* cairoCtx,
                                 const Rect& panelRect,
+                                float contentH,
+                                float scrollY,
                                 const std::vector<ContextMenuItem>& items,
                                 const std::vector<Rect>& itemRects,
                                 int hoveredIdx,
@@ -581,6 +676,8 @@ void LAppContextMenu::DrawPanel(void* cairoCtx,
     cairo_t* cr = static_cast<cairo_t*>(cairoCtx);
     bool showChecks = HasAnyCheckedItem(items);
     float leftPad = showChecks ? kItemCheckPadLeft : kItemTextPadLeft;
+    float maxScroll = std::max(0.0f, contentH - panelRect.h);
+    bool scrollable = (maxScroll > 0.5f);
 
     // Soft layered drop shadow
     for (int s = 3; s >= 1; --s)
@@ -610,10 +707,29 @@ void LAppContextMenu::DrawPanel(void* cairoCtx,
     PangoFontDescription* fontNormal = pango_font_description_from_string("Sans 10.5");
     PangoFontDescription* fontBold = pango_font_description_from_string("Sans SemiBold 10.5");
 
+    cairo_save(cr);
+    if (scrollable)
+    {
+        cairo_rectangle(cr,
+                        panelRect.x + 1.0,
+                        panelRect.y + kMenuPadY - 1.0,
+                        panelRect.w - 2.0,
+                        panelRect.h - (kMenuPadY - 1.0) * 2.0);
+        cairo_clip(cr);
+        cairo_translate(cr, 0.0, -static_cast<double>(scrollY));
+    }
+
+    float visTop = panelRect.y + scrollY - kItemHeight;
+    float visBottom = panelRect.y + scrollY + panelRect.h + kItemHeight;
+
     for (size_t i = 0; i < items.size(); ++i)
     {
         const ContextMenuItem& item = items[i];
         const Rect& r = itemRects[i];
+        if (scrollable && (r.y + r.h < visTop || r.y > visBottom))
+        {
+            continue;
+        }
 
         if (item.isSeparator)
         {
@@ -708,6 +824,27 @@ void LAppContextMenu::DrawPanel(void* cairoCtx,
         }
     }
 
+    cairo_restore(cr);
+
+    if (scrollable)
+    {
+        double trackX = panelRect.x + panelRect.w - kScrollbarPad - kScrollbarWidth;
+        double trackY = panelRect.y + kMenuPadY + 2.0;
+        double trackH = std::max(24.0, static_cast<double>(panelRect.h) - (kMenuPadY + 2.0) * 2.0);
+        DrawRoundedRect(cr, trackX, trackY, kScrollbarWidth, trackH, kScrollbarWidth * 0.5);
+        cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.08);
+        cairo_fill(cr);
+
+        double ratio = static_cast<double>(panelRect.h) / static_cast<double>(contentH);
+        double thumbH = std::max(26.0, trackH * ratio);
+        if (thumbH > trackH) thumbH = trackH;
+        double progress = (maxScroll > 0.0f) ? static_cast<double>(scrollY / maxScroll) : 0.0;
+        double thumbY = trackY + (trackH - thumbH) * progress;
+        DrawRoundedRect(cr, trackX, thumbY, kScrollbarWidth, thumbH, kScrollbarWidth * 0.5);
+        cairo_set_source_rgba(cr, 0.68, 0.62, 1.0, 0.62);
+        cairo_fill(cr);
+    }
+
     pango_font_description_free(fontNormal);
     pango_font_description_free(fontBold);
     g_object_unref(layout);
@@ -747,11 +884,11 @@ void LAppContextMenu::RebuildTexture()
     cairo_scale(cr, _scale, _scale);
     cairo_translate(cr, -_texBounds.x, -_texBounds.y);
 
-    DrawPanel(cr, _mainRect, _items, _mainItemRects, _hoveredMainIdx, _openSubmenuIdx);
+    DrawPanel(cr, _mainRect, _mainContentH, _mainScrollY, _items, _mainItemRects, _hoveredMainIdx, _openSubmenuIdx);
 
     if (_openSubmenuIdx >= 0 && _openSubmenuIdx < static_cast<int>(_items.size()))
     {
-        DrawPanel(cr, _subRect, _items[_openSubmenuIdx].children, _subItemRects, _hoveredSubIdx, -1);
+        DrawPanel(cr, _subRect, _subContentH, _subScrollY, _items[_openSubmenuIdx].children, _subItemRects, _hoveredSubIdx, -1);
     }
 
     cairo_surface_flush(surf);

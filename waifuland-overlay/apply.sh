@@ -27,6 +27,16 @@ elif patch -p1 -d "$DEST" --forward --dry-run < "$HERE/sigpipe.patch" >/dev/null
 else
     echo "warning: could not apply SIGPIPE fix to $SRC_DIR (source differs); apply waifuland-overlay/sigpipe.patch manually" >&2
 fi
+
+# Forward mouse-wheel scroll events into the context menu so long Talk model lists scroll.
+if grep -q '_contextMenu->OnScroll' "$SRC_DIR/LAppDelegate.cpp"; then
+    echo "Context menu scroll fix already present in $SRC_DIR"
+elif patch -p1 -d "$DEST" --forward --dry-run < "$HERE/context_menu_scroll.patch" >/dev/null 2>&1; then
+    patch -p1 -d "$DEST" --forward --no-backup-if-mismatch < "$HERE/context_menu_scroll.patch" >/dev/null
+    echo "Applied context menu scroll fix to $SRC_DIR"
+else
+    echo "warning: could not apply context menu scroll fix to $SRC_DIR (source differs); apply waifuland-overlay/context_menu_scroll.patch manually" >&2
+fi
 echo "Applied persona Talk model overlay to $SRC_DIR"
 echo "Reconfigure before building (CMAKE_SUPPRESS_REGENERATION is on):"
 echo "  cmake -S '$DEST' -B '$DEST/build'"

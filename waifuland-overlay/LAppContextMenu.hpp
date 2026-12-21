@@ -39,6 +39,9 @@ public:
     // action: 1=press, 0=release). Returns true if consumed by the menu.
     bool OnMouseButton(int button, int action, float bufX, float bufY);
 
+    // Handle mouse wheel scroll events while open. Returns true if consumed.
+    bool OnScroll(double xoffset, double yoffset, float bufX, float bufY);
+
     // Render the menu into the current OpenGL framebuffer (buffer dimensions).
     void Render(int bufW, int bufH);
 
@@ -61,12 +64,21 @@ private:
                      float anchorX, float anchorY,
                      float minWidth,
                      Rect& outRect,
-                     std::vector<Rect>& outItemRects) const;
+                     std::vector<Rect>& outItemRects,
+                     float& outContentH) const;
+    int HitTestPanel(const Rect& panelRect,
+                     float contentH,
+                     float scrollY,
+                     const std::vector<ContextMenuItem>& items,
+                     const std::vector<Rect>& itemRects,
+                     float lx, float ly) const;
     void LayoutSubmenu();
     bool EnsureShader();
     void RebuildTexture();
     void DrawPanel(void* cairoCtx,
                    const Rect& panelRect,
+                   float contentH,
+                   float scrollY,
                    const std::vector<ContextMenuItem>& items,
                    const std::vector<Rect>& itemRects,
                    int hoveredIdx,
@@ -82,11 +94,15 @@ private:
     std::vector<ContextMenuItem> _items;
     Rect _mainRect;
     std::vector<Rect> _mainItemRects;
+    float _mainContentH = 0.0f;
+    float _mainScrollY = 0.0f;
     int _hoveredMainIdx = -1;
 
     int _openSubmenuIdx = -1;
     Rect _subRect;
     std::vector<Rect> _subItemRects;
+    float _subContentH = 0.0f;
+    float _subScrollY = 0.0f;
     int _hoveredSubIdx = -1;
 
     // Bounding box in logical pixels for the rendered Cairo texture

@@ -1,0 +1,10 @@
+--- a/src/LAppDelegate.cpp
++++ b/src/LAppDelegate.cpp
+@@ -468,6 +468,7 @@ void LAppDelegate::OnScrollCallBack(void* window, double xoffset, double yoffset)
+ {
+     if (_contextMenu && _contextMenu->IsOpen())
+     {
++        _contextMenu->OnScroll(xoffset, yoffset, _mouseX, _mouseY);
+         return;
+     }
+     float scale = 1.0f + (yoffset * 0.1f);
