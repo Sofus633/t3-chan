@@ -181,7 +181,7 @@ cat explanation.json | t3-chan-tts --sequence -
 
 When talking to **t3-chan** in a voice session:
 
-- Say **"explanation mode ..."** / **"explain on screen ..."** (French: **"mode explication ..."** / **"explique sur l'écran ..."**) to ask the agent to respond with a live Explanation Mode sequence.
+- Ask to **explain** something — **"explain ..."**, **"can you explain ..."**, **"explanation mode ..."**, **"explain on screen ..."** (French: **"explique ..."**, **"explique-moi ..."**, **"mode explication ..."**, **"explique sur l'écran ..."**). Every model then gets a live Explanation Mode sequence instead of a text-only answer.
 - Say **"clear drawings"** / **"clear the screen"** (French: **"efface le dessin"** / **"efface l'écran"**) to clear the overlay immediately without waiting for an LLM round-trip.
 - Interrupting TTS (`SIGTERM` / `SIGINT` or starting a new speech turn) immediately stops playback and clears the Explanation Mode overlay cleanly.
 

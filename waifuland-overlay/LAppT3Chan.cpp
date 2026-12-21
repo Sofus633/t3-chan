@@ -127,7 +127,7 @@ bool UnixSendRecv(const std::string& sockPath, const std::string& payload, std::
 
     reply->clear();
     char buf[1024];
-    while (reply->size() < 8192)
+    while (reply->size() < 65536)
     {
         ssize_t n = read(fd, buf, sizeof(buf));
         if (n < 0)
@@ -217,6 +217,16 @@ bool WriteConfigVar(const std::string& key, const std::string& val)
         mkdir(dir.c_str(), 0700);
     }
     std::string text = ReadFile(path);
+    if (text.empty())
+    {
+        const char* explicitCfg = getenv("T3_CHAN_CONFIG");
+        if (!explicitCfg || !explicitCfg[0])
+        {
+            std::string legacy = EnvOr("XDG_CONFIG_HOME", HomeDir() + "/.config") + "/t3-voice/config";
+            std::string legacyText = ReadFile(legacy);
+            if (!legacyText.empty()) text = legacyText;
+        }
+    }
     std::string line = key + "=\"" + val + "\"";
     std::string prefix = key + "=";
     std::istringstream in(text);
@@ -246,6 +256,9 @@ bool WriteConfigVar(const std::string& key, const std::string& val)
 void ClearCurrentThread()
 {
     unlink(ThreadFilePath().c_str());
+    // Voice routing reads t3-voice/current_thread, not the t3-chan copy.
+    std::string voice = EnvOr("XDG_STATE_HOME", HomeDir() + "/.local/state") + "/t3-voice/current_thread";
+    if (voice != ThreadFilePath()) unlink(voice.c_str());
 }
 
 std::vector<T3TalkModel> LocalCatalog()
@@ -330,7 +343,7 @@ bool LAppT3Chan::SetTalkModel(const std::string& provider, const std::string& mo
     std::string payload = std::string("{\"op\":\"set_model\",\"provider\":") +
                           JsonQuote(provider) + ",\"model\":" + JsonQuote(model) + "}";
     std::string reply;
-    if (UnixSendRecv(ControlSock(), payload, &reply, 600))
+    if (UnixSendRecv(ControlSock(), payload, &reply, 5000))
     {
         JsonValue root;
         std::string err;
@@ -341,7 +354,10 @@ bool LAppT3Chan::SetTalkModel(const std::string& provider, const std::string& mo
         }
     }
 
-    bool wrote = WriteConfigVar("T3_PROVIDER", provider) && WriteConfigVar("T3_MODEL", model);
+    bool wrote = WriteConfigVar("T3_PROVIDER", provider) &&
+                 WriteConfigVar("T3_MODEL", model) &&
+                 WriteConfigVar("T3_REASONING_OPTION", "") &&
+                 WriteConfigVar("T3_REASONING_VALUE", "");
     ClearCurrentThread();
     return wrote;
 }

@@ -143,6 +143,37 @@ _EXPLAIN_STRIP_KEYS: frozenset[str] = frozenset({
 _EXPLAIN_WRITE_STRIP_KEYS: frozenset[str] = _EXPLAIN_STRIP_KEYS - {"text"}
 
 
+_EXPLAIN_ENDPOINT_TYPES = frozenset({
+    "line", "arrow", "double_arrow", "curved_arrow", "elbow_arrow",
+})
+
+
+def _explain_num(val: Any) -> float | None:
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _explain_pair(val: Any) -> tuple[float, float] | None:
+    if isinstance(val, (list, tuple)) and len(val) >= 2:
+        x, y = _explain_num(val[0]), _explain_num(val[1])
+        if x is not None and y is not None:
+            return x, y
+    if isinstance(val, dict):
+        x, y = _explain_num(val.get("x")), _explain_num(val.get("y"))
+        if x is not None and y is not None:
+            return x, y
+    return None
+
+
+def _explain_norm1000(values: list[float]) -> list[float]:
+    """Turn 0..1 coordinates into the 0..1000 space the overlay actually draws."""
+    if values and max(abs(v) for v in values) <= 1.5:
+        return [v * 1000.0 for v in values]
+    return values
+
+
 def sanitize_explain_elements(elements: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
     """Filter and sanitize draw elements for Explanation Mode.
 
@@ -150,10 +181,16 @@ def sanitize_explain_elements(elements: list[dict[str, Any]] | None) -> list[dic
     `write`/`handwrite`) in `EXPLAIN_ALLOWED_TYPES` and strips all pill/fill/card
     attributes so shapes render as pure detached strokes on the transparent canvas
     (never UI scenes, callouts, badges, or background cards).
+
+    Also accepts the common model mistakes that previously drew nothing:
+    `from`/`to` instead of `x1,y1,x2,y2`, unit coordinates in 0..1, and
+    handwriting with no position (those used to stack on one pixel).
     """
     if not elements:
         return []
     out: list[dict[str, Any]] = []
+    write_i = 0
+    arrow_i = 0
     for raw in elements:
         if not isinstance(raw, dict):
             continue
@@ -172,6 +209,49 @@ def sanitize_explain_elements(elements: list[dict[str, Any]] | None) -> list[dic
             if not txt:
                 continue
             cleaned["text"] = txt
+            x = _explain_num(cleaned.get("x"))
+            y = _explain_num(cleaned.get("y"))
+            if x is None or y is None:
+                x = 180.0 + (write_i % 4) * 200.0
+                y = 220.0 + (write_i // 4) * 170.0
+            else:
+                x, y = _explain_norm1000([x, y])
+            cleaned["x"] = x
+            cleaned["y"] = y
+            write_i += 1
+        elif kind in _EXPLAIN_ENDPOINT_TYPES:
+            if "x1" not in cleaned or "y1" not in cleaned or "x2" not in cleaned or "y2" not in cleaned:
+                start = _explain_pair(cleaned.get("from")) or _explain_pair(cleaned.get("start"))
+                end = _explain_pair(cleaned.get("to")) or _explain_pair(cleaned.get("end"))
+                if start and end:
+                    cleaned["x1"], cleaned["y1"] = start
+                    cleaned["x2"], cleaned["y2"] = end
+                else:
+                    y = 320.0 + len(out) * 90.0
+                    cleaned.setdefault("x1", 180.0)
+                    cleaned.setdefault("y1", y)
+                    cleaned.setdefault("x2", 760.0)
+                    cleaned.setdefault("y2", y)
+            nums = [_explain_num(cleaned.get(k)) for k in ("x1", "y1", "x2", "y2")]
+            if any(n is None for n in nums):
+                continue
+            raw_pts = [float(n) for n in nums]
+            if max(abs(v) for v in raw_pts) <= 1.5:
+                x1, y1, x2, y2 = (v * 1000.0 for v in raw_pts)
+                # Unit arrows at the top edge draw off the visible page.
+                if abs(y1) < 40.0 and abs(y2) < 40.0:
+                    y = 360.0 + arrow_i * 140.0
+                    y1 = y2 = y
+                    if abs(x2 - x1) > 700.0:
+                        x1, x2 = (220.0, 780.0) if x2 >= x1 else (780.0, 220.0)
+                cleaned["x1"], cleaned["y1"], cleaned["x2"], cleaned["y2"] = x1, y1, x2, y2
+            else:
+                cleaned["x1"], cleaned["y1"], cleaned["x2"], cleaned["y2"] = raw_pts
+            cleaned.pop("from", None)
+            cleaned.pop("to", None)
+            cleaned.pop("start", None)
+            cleaned.pop("end", None)
+            arrow_i += 1
         out.append(cleaned)
     return out
 
@@ -908,6 +988,13 @@ class DrawOverlay:
         sname = el.get("_skin") or el.get("skin") or self.skin_name or "auto"
         return resolve_explain_skin(str(sname), query_waifuland=not self.dry_run)
 
+    def _safe_organic_strokes(self, el: dict[str, Any], skin: ExplainSkin) -> list[_StrokePath]:
+        """One bad shape must not blank the rest of the explanation."""
+        try:
+            return self._element_to_organic_strokes(el, skin)
+        except Exception:
+            return []
+
     def _element_to_organic_strokes(self, el: dict[str, Any], skin: ExplainSkin) -> list[_StrokePath]:
         """Decompose an Explanation Mode element into smooth organic hand-drawn strokes."""
         kind = str(el.get("type", "line")).lower().strip()
@@ -925,6 +1012,9 @@ class DrawOverlay:
         arrow_size = float(el["arrow_size"]) if el.get("arrow_size") is not None else max(15.0, width * 4.4)
         rng = _deterministic_rng((el.get("id"), kind, el.get("x"), el.get("y"), el.get("x1"), el.get("y1"), el.get("x2"), el.get("y2"), el.get("text")))
         strokes: list[_StrokePath] = []
+
+        if kind in _EXPLAIN_ENDPOINT_TYPES and any(k not in el for k in ("x1", "y1", "x2", "y2")):
+            return []
 
         if kind == "line":
             p1 = self._to_px(float(el["x1"]), float(el["y1"]), cs)
@@ -1512,7 +1602,7 @@ class DrawOverlay:
         show_tip: bool = False,
     ) -> None:
         skin_obj = self._resolve_element_skin(el, override_skin=skin)
-        strokes = self._element_to_organic_strokes(el, skin_obj)
+        strokes = self._safe_organic_strokes(el, skin_obj)
         if not strokes:
             return
         if progress >= 1.0:
@@ -1972,7 +2062,7 @@ class DrawOverlay:
         all_strokes: list[tuple[_StrokePath, ExplainSkin]] = []
         for el in active_elements:
             el_skin = self._resolve_element_skin(el, override_skin=skin_obj)
-            for st in self._element_to_organic_strokes(el, el_skin):
+            for st in self._safe_organic_strokes(el, el_skin):
                 all_strokes.append((st, el_skin))
 
         if all_strokes:
@@ -2177,7 +2267,7 @@ class DrawOverlay:
                     total_px = sum(
                         s.total_len
                         for el in added_elements
-                        for s in self._element_to_organic_strokes(el, resolved_skin)
+                        for s in self._safe_organic_strokes(el, resolved_skin)
                     )
                     dur_s = max(0.50, min(2.4, total_px / max(240.0, resolved_skin.pixels_per_sec)))
                 self.visible = True

@@ -654,11 +654,24 @@ class TestVoiceCommandRouting(unittest.TestCase):
             kind, _ = self._parse(phrase)
             self.assertEqual(kind, "CLEAR_DRAW", f"Failed for: {phrase}")
 
-        # Normal questions containing "explain" must NOT hijack into EXPLAIN
+        # Asking for an explanation uses visual Explanation Mode on every model.
+        for phrase, expected_rest in (
+            ("explain closures in JavaScript", "closures in JavaScript"),
+            ("can you explain why this unit test failed?", "why this unit test failed?"),
+            ("Okay, can you please explain a linker list", "a linker list"),
+            ("please explain a linked list", "a linked list"),
+            ("explique-moi la différence entre let et const", "la différence entre let et const"),
+            ("peux-tu expliquer une liste chaînée", "une liste chaînée"),
+        ):
+            kind, rest = self._parse(phrase)
+            self.assertEqual(kind, "EXPLAIN", f"Failed for: {phrase}")
+            self.assertEqual(rest, expected_rest)
+
+        # Mentioning explain inside another task must NOT hijack into EXPLAIN
         for normal in (
-            "explain closures in JavaScript",
-            "can you explain why this unit test failed?",
-            "explique-moi la différence entre let et const",
+            "write a function that explains closures",
+            "don't explain, just fix the bug",
+            "add an explanation of the API to the README",
         ):
             kind, _ = self._parse(normal)
             self.assertEqual(kind, "KEEP", f"Incorrectly hijacked: {normal}")
@@ -689,6 +702,21 @@ class TestExplanationMode(unittest.TestCase):
         self.assertEqual(cleaned[0]["group"], "g1")
         self.assertEqual(cleaned[1]["arrow_size"], 18)
         self.assertEqual(cleaned[2]["id"], "c1")
+
+        # Model mistakes that used to blank the screen: from/to, 0..1 coords, stacked writes.
+        repaired = sanitize_explain_elements([
+            {"type": "write", "text": "A"},
+            {"type": "arrow", "from": [0, 0], "to": [1, 0]},
+            {"type": "write", "text": "B"},
+        ])
+        self.assertEqual([e["type"] for e in repaired], ["write", "arrow", "write"])
+        self.assertNotEqual((repaired[0]["x"], repaired[0]["y"]), (repaired[2]["x"], repaired[2]["y"]))
+        self.assertEqual(repaired[1]["x1"], 220.0)
+        self.assertEqual(repaired[1]["x2"], 780.0)
+        self.assertGreaterEqual(repaired[1]["y1"], 300.0)
+        self.assertLessEqual(repaired[1]["y1"], 900.0)
+        self.assertNotIn("from", repaired[1])
+        self.assertNotIn("to", repaired[1])
 
         # Verify all EXPLAIN_ALLOWED_TYPES survive sanitization (write/handwrite require text)
         all_allowed = [
@@ -1272,8 +1300,14 @@ class TestExplanationMode(unittest.TestCase):
             try:
                 listed = client.call({"op": "list_models"})
                 self.assertTrue(listed["ok"])
-                self.assertIn("overlay", listed)
-                self.assertTrue(listed["overlay"])
+                self.assertTrue(listed.get("models"))
+                self.assertNotIn("overlay", listed)
+
+                overlay_listed = client.call({"op": "list_models", "format": "overlay"})
+                self.assertTrue(overlay_listed["ok"])
+                self.assertTrue(overlay_listed.get("overlay"))
+                self.assertIn("current", overlay_listed)
+                self.assertNotIn("models", overlay_listed)
 
                 paused = client.call({"op": "draw", "action": "pause_ttl"})
                 self.assertTrue(paused["ok"])
@@ -1303,6 +1337,37 @@ class TestExplanationMode(unittest.TestCase):
                 daemon.shutdown()
                 t.join(timeout=2.0)
                 daemon_mod.BUBBLE_SOCK = old_bubble
+                os.environ.clear()
+                os.environ.update(old)
+
+    def test_set_talk_model_seeds_from_legacy_t3_voice_config(self):
+        from control.talk_models import set_talk_model
+
+        with tempfile.TemporaryDirectory() as td:
+            old = os.environ.copy()
+            try:
+                os.environ.pop("T3_CHAN_CONFIG", None)
+                os.environ["XDG_CONFIG_HOME"] = td
+                os.environ["XDG_STATE_HOME"] = td
+                os.environ["T3_CHAN_T3_SETTINGS"] = os.path.join(td, "missing.json")
+                os.environ["T3_CHAN_SKIP_MODEL_APPLY"] = "1"
+                legacy_dir = os.path.join(td, "t3-voice")
+                os.makedirs(legacy_dir, exist_ok=True)
+                legacy_cfg = os.path.join(legacy_dir, "config")
+                with open(legacy_cfg, "w", encoding="utf-8") as f:
+                    f.write('T3_PROJECT="/mnt/example/proj"\nWHISPER_THREADS=10\n')
+
+                res = set_talk_model("grok", "grok-4.6")
+                self.assertTrue(res["ok"])
+
+                new_cfg = os.path.join(td, "t3-chan", "config")
+                with open(new_cfg, encoding="utf-8") as f:
+                    content = f.read()
+                self.assertIn('T3_PROJECT="/mnt/example/proj"', content)
+                self.assertIn("WHISPER_THREADS=10", content)
+                self.assertIn('T3_PROVIDER="grok"', content)
+                self.assertIn('T3_MODEL="grok-4.6"', content)
+            finally:
                 os.environ.clear()
                 os.environ.update(old)
 

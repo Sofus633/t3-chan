@@ -136,7 +136,7 @@ typedef struct {
     MenuItem menu_items[MAX_MENU_ITEMS];
     int menu_count;
     int menu_hover;
-    char models_overlay[2048];
+    char models_overlay[8192];
     char current_model_key[128];
     char current_model_label[96];
 
@@ -294,8 +294,8 @@ static void hide_speech_bubbles(App *app) {
 }
 
 static void fetch_models(App *app) {
-    char reply[4096];
-    if (!control_rpc(app, "{\"op\":\"list_models\"}", reply, sizeof(reply))) return;
+    char reply[16384];
+    if (!control_rpc(app, "{\"op\":\"list_models\",\"format\":\"overlay\"}", reply, sizeof(reply))) return;
     json_string_after(reply, "overlay", app->models_overlay, sizeof(app->models_overlay));
     const char *cur = strstr(reply, "\"current\"");
     if (cur) {
@@ -1083,7 +1083,7 @@ static void add_model_menu_items(App *app) {
         back->destructive = false;
     }
 
-    char copy[2048];
+    char copy[8192];
     snprintf(copy, sizeof(copy), "%s", app->models_overlay);
     char *saveptr = NULL;
     char *tok = strtok_r(copy, "|", &saveptr);

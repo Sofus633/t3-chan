@@ -293,7 +293,7 @@ else
     fail "routing: explicit sub-agent on busy thread queued or overwrote current_thread"
 fi
 
-# Case F: Explanation mode voice prefix routes with [Explanation mode: ...] wrapper & non-prefix stays normal
+# Case F: Explanation requests route with [Explanation mode: ...] wrapper
 : >"$ROUTING_TMP/t3.log"
 echo "idle" >"$ROUTING_TMP/t3.state"
 run_mock_chan send "explanation mode how auth middleware works"
@@ -302,6 +302,18 @@ if grep -q "SEND_PAYLOAD\[mcp:aaaaaaaa-1111-2222-3333-444444444444\]: \[Explanat
     ok "routing: explanation mode prefix wraps prompt in active session"
 else
     fail "routing: explanation mode prefix failed"
+fi
+
+: >"$ROUTING_TMP/t3.log"
+echo "idle" >"$ROUTING_TMP/t3.state"
+run_mock_chan send "Okay, can you please explain a linked list"
+if grep -q "SEND_PAYLOAD\[mcp:aaaaaaaa-1111-2222-3333-444444444444\]: \[Explanation mode:" "$ROUTING_TMP/t3.log" \
+   && grep -q "MUST visually explain" "$ROUTING_TMP/t3.log" \
+   && grep -q "a linked list" "$ROUTING_TMP/t3.log" \
+   && ! grep -q "CMD: thread start" "$ROUTING_TMP/t3.log"; then
+    ok "routing: plain explain request uses visual explanation mode"
+else
+    fail "routing: plain explain request was not wrapped as explanation mode"
 fi
 
 # Case G: parse_voice_command checks for EXPLAIN & CLEAR_DRAW (EN + FR) and non-hijack of normal questions
@@ -322,7 +334,8 @@ assert parse("explain on screen how this works") == ("EXPLAIN", "how this works"
 assert parse("mode explication montre le flux") == ("EXPLAIN", "montre le flux")
 assert parse("clear drawings")[0] == "CLEAR_DRAW"
 assert parse("efface le dessin")[0] == "CLEAR_DRAW"
-assert parse("explain closures in javascript")[0] == "KEEP"
+assert parse("explain closures in javascript") == ("EXPLAIN", "closures in javascript")
+assert parse("write a function that explains closures")[0] == "KEEP"
 EOF
 ok "parse_voice_command handles EXPLAIN & CLEAR_DRAW without hijacking normal chat"
 

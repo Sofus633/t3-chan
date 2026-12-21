@@ -227,7 +227,19 @@ class ControlDaemon:
 
         if op in ("list_models", "models"):
             try:
-                return list_talk_models()
+                listed = list_talk_models()
+                if isinstance(listed, dict):
+                    fmt = str(req.get("format") or "").strip().lower()
+                    if fmt == "overlay":
+                        return {
+                            "ok": bool(listed.get("ok", True)),
+                            "current": listed.get("current"),
+                            "overlay": listed.get("overlay", ""),
+                        }
+                    # Default response omits the duplicate overlay string so JSON clients
+                    # get only the structured catalog.
+                    listed.pop("overlay", None)
+                return listed
             except Exception as e:
                 return {"ok": False, "error": str(e)}
 
@@ -236,6 +248,16 @@ class ControlDaemon:
                 res = set_talk_model(req.get("provider"), req.get("model"))
                 if res.get("ok"):
                     _notify_bubble(f"Talk model: {res.get('label') or res.get('model') or 'project default'}")
+                    # Keep this reply tiny. The avatar only reads `ok` and stops at 8KB,
+                    # and the full catalog is one long line that used to be truncated.
+                    return {
+                        "ok": True,
+                        "provider": res.get("provider") or "",
+                        "model": res.get("model") or "",
+                        "label": res.get("label") or "",
+                        "thread_updated": bool(res.get("thread_updated")),
+                        "thread_reset": bool(res.get("thread_reset")),
+                    }
                 return res
             except Exception as e:
                 return {"ok": False, "error": str(e)}

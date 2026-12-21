@@ -582,6 +582,21 @@ if m:
     print(m.group(1).strip())
     sys.exit(0)
 
+# Any request to explain something (not only "explanation mode") is visual.
+explain_request_pattern = re.compile(
+    r"^(?:"
+    + lead_en + r"(?:(?:can|could|would)\s+you\s+)?(?:please\s+)?explain(?:\s+to\s+me|\s+me)?"
+    r"|"
+    + lead_fr + r"(?:(?:tu\s+)?(?:peux|pourrais)(?:[-\s]tu)?\s+)?(?:(?:m'|me\s+))?explique(?:r|z)?(?:[-\s]moi)?"
+    r")[\s,.:;!?-]*(.*)$",
+    re.IGNORECASE,
+)
+m = explain_request_pattern.match(text)
+if m:
+    print("EXPLAIN")
+    print(m.group(1).strip())
+    sys.exit(0)
+
 control_pattern = re.compile(
     r"^(?:"
     + lead_en +
@@ -1046,7 +1061,7 @@ send_to_t3() {
             speak "Tell me what you want me to explain on screen."
             return 0
         fi
-        transcript="[Explanation mode: explain this step by step by running \`t3-chan explain --json '<json>'\` with a synchronized sequence of spoken steps and ONLY detached floating basic shapes (line, polyline, freehand, arrow, double_arrow, curved_arrow, elbow_arrow, circle, ellipse, rect, box, target, crosshair — never text pills, cards, fills, or UI panels). After \`t3-chan explain\` finishes, keep your final text reply empty or 2-3 words so it is not spoken twice.]"$'\n'"$rest"
+        transcript="[Explanation mode: the user asked for an explanation. Every model MUST visually explain it by running \`t3-chan explain --json '<json>'\` now. A text-only answer is wrong. Coordinates are 0 to 1000. write needs x and y. arrow needs x1, y1, x2, y2. Never use from or to. Use spoken steps plus ONLY detached floating basic shapes and single-line handwriting: line, polyline, freehand, arrow, double_arrow, curved_arrow, elbow_arrow, circle, ellipse, rect, box, target, crosshair, write, handwrite. No UI panels, cards, fills, or text pills. Set skin to auto (witch for Mao, chalk for Hiyori, ink for Haru, celestial for Rice, neon, minimal). After \`t3-chan explain\` finishes, keep your final text reply empty or 2-3 words so it is not spoken twice. Use \`t3-chan explain clear\` to clear.]"$'\n'"$rest"
     fi
 
     if [[ $cmd_type == "CONTROL" ]]; then
@@ -1164,7 +1179,7 @@ send_to_t3() {
     else
         local payload="$transcript"
         if [[ ${VOICE_HINT:-1} -eq 1 ]]; then
-            payload+=$'\n\n[Voice mode: always start with a short one-sentence summary first, then brief details if needed. Keep your reply concise and natural for text-to-speech. Session & sub-agent routing: (1) Stay in this same session by default—never create a new top-level session for every question. (2) When the main thread is free, handle the request directly in the main thread instead of spawning a sub-agent. (3) When work needs to run in parallel or when asked for a sub-agent, default to running a nested sub-agent inside this same session (never queue tasks behind each other); if multiple sub-agents finish together, merge their results into one combined response. (4) Decide whether a request genuinely warrants a separate top-level session—only open a new session (via t3_thread_launch followed by `t3-chan set <new_thread_id>`) when the user asks for a new session or the request is clearly an independent, unrelated topic/project that needs its own isolated conversation. If the user asks to change the talking model, they can right-click the on-screen explanation and choose Talk model (or run `t3-chan model list` / `t3-chan model set`). If the user asks to change the TTS voice, run `t3-chan voice list` and `t3-chan voice set <name>`. If the user asks about the on-screen anime character, use `t3-chan avatar` (show, hide, model <name>, auto-hide, always-on). For low-latency mouse, keyboard, and screen vision desktop control, use `t3-chan control` (move, click, drag, scroll, type, key, screenshot, run, stop, status). For Explanation Mode (synchronized spoken steps + organic tracing detached floating shapes & handwriting on screen), run `t3-chan explain --json \'{"skin":"auto","steps":[{"say":"...","draw":[...]}]}\'` using ONLY basic floating shapes and single-line floating handwriting (line, polyline, freehand, arrow, double_arrow, curved_arrow, elbow_arrow, circle, ellipse, rect, box, target, crosshair, write, handwrite—no UI panels, cards, fills, or text pills; skins auto-adapt to your persona/avatar: witch for Mao, chalk for Hiyori, ink for Haru, celestial for Rice, neon, minimal), keep your final text reply empty or 2-3 words afterwards so it is not spoken twice, and use `t3-chan explain clear` to clear.]'
+            payload+=$'\n\n[Voice mode: always start with a short one-sentence summary first, then brief details if needed. Keep your reply concise and natural for text-to-speech. Session & sub-agent routing: (1) Stay in this same session by default—never create a new top-level session for every question. (2) When the main thread is free, handle the request directly in the main thread instead of spawning a sub-agent. (3) When work needs to run in parallel or when asked for a sub-agent, default to running a nested sub-agent inside this same session (never queue tasks behind each other); if multiple sub-agents finish together, merge their results into one combined response. (4) Decide whether a request genuinely warrants a separate top-level session—only open a new session (via t3_thread_launch followed by `t3-chan set <new_thread_id>`) when the user asks for a new session or the request is clearly an independent, unrelated topic/project that needs its own isolated conversation. If the user asks to change the talking model, they can right-click the on-screen explanation and choose Talk model (or run `t3-chan model list` / `t3-chan model set`). If the user asks to change the TTS voice, run `t3-chan voice list` and `t3-chan voice set <name>`. If the user asks about the on-screen anime character, use `t3-chan avatar` (show, hide, model <name>, auto-hide, always-on). For low-latency mouse, keyboard, and screen vision desktop control, use `t3-chan control` (move, click, drag, scroll, type, key, screenshot, run, stop, status). When the user asks you to explain something, you MUST visually explain it with Explanation Mode instead of a text-only answer (synchronized spoken steps + organic tracing detached floating shapes & handwriting on screen). Run `t3-chan explain --json \'{"skin":"auto","steps":[{"say":"...","draw":[...]}]}\'` using ONLY basic floating shapes and single-line floating handwriting (line, polyline, freehand, arrow, double_arrow, curved_arrow, elbow_arrow, circle, ellipse, rect, box, target, crosshair, write, handwrite—no UI panels, cards, fills, or text pills; skins auto-adapt to your persona/avatar: witch for Mao, chalk for Hiyori, ink for Haru, celestial for Rice, neon, minimal), keep your final text reply empty or 2-3 words afterwards so it is not spoken twice, and use `t3-chan explain clear` to clear.]'
         fi
         log "starting new thread in $T3_PROJECT: $transcript"
         notify "Message sent to T3"
@@ -1200,7 +1215,12 @@ send_to_t3() {
             exec 6>&-
             exec 8>&-
             log "ERROR: failed to create thread (rc=$rc). Output: $out"
-            notify "Failed to start T3 thread (see log)"
+            if [[ ${#model_args[@]} -eq 0 ]]; then
+                notify "No default model set — pick a Talk model first"
+                speak "No default model is set for this project. Right-click to pick a talk model."
+            else
+                notify "Failed to start T3 thread (see log)"
+            fi
             avatar_schedule_hide
             return 1
         fi

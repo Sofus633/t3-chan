@@ -123,14 +123,32 @@ def _read_config_map(path: str | None = None) -> dict[str, str]:
     return cfg
 
 
+def _legacy_voice_config_path(primary: str) -> str:
+    return os.path.join(os.path.dirname(os.path.dirname(primary)), "t3-voice", "config")
+
+
 def _write_config_var(key: str, val: str, path: str | None = None) -> None:
     path = path or config_path()
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    text = ""
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
             text = f.read()
     except OSError:
-        text = ""
+        # When creating the primary t3-chan config for the first time, seed it from
+        # the legacy t3-voice config so we don't shadow T3_PROJECT, WHISPER_DIR, etc.
+        try:
+            is_default_primary = os.path.realpath(path) == os.path.realpath(_default_config_path())
+        except OSError:
+            is_default_primary = False
+        if is_default_primary:
+            legacy = _legacy_voice_config_path(path)
+            if os.path.isfile(legacy):
+                try:
+                    with open(legacy, encoding="utf-8", errors="replace") as f:
+                        text = f.read()
+                except OSError:
+                    text = ""
     line = f'{key}="{val}"'
     pat = re.compile(rf"^{re.escape(key)}=.*$", re.MULTILINE)
     if pat.search(text):

@@ -260,6 +260,39 @@ def _schedule_detached_draw_clear(draw_sock: str, delay_ms: int) -> None:
         pass
 
 
+def _ensure_control_daemon(sock_path: str) -> bool:
+    """Start the control daemon when explanation drawing would otherwise miss the screen.
+
+    The TTS interpreter has no Pillow. Drawing has to go through the daemon,
+    which renders on the overlay. A missing daemon used to fall back in-process
+    and crash, while the command still looked successful.
+    """
+    client = ControlClient(sock_path=sock_path)
+    if client.is_running():
+        return True
+    bin_path = os.environ.get("T3_CHAN_CONTROL_BIN", "").strip()
+    if not bin_path:
+        candidate = os.path.expanduser("~/.local/bin/t3-chan-control")
+        bin_path = candidate if os.path.isfile(candidate) else (shutil.which("t3-chan-control") or "")
+    if not bin_path:
+        return False
+    try:
+        subprocess.Popen(
+            [bin_path, "daemon"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        return False
+    for _ in range(25):
+        if client.is_running():
+            return True
+        time.sleep(0.2)
+    return False
+
+
 class ExplainOverlaySession:
     """Stateful incremental overlay session for Explanation Mode sequences.
 
@@ -311,6 +344,8 @@ class ExplainOverlaySession:
 
         if prefer_daemon and not dry_run:
             client = ControlClient(sock_path=sock_path)
+            if not client.is_running():
+                _ensure_control_daemon(sock_path)
             if client.is_running():
                 self._client = client
                 self._use_daemon = True
@@ -493,7 +528,8 @@ class ExplainOverlaySession:
             saved_frame = True
 
         self.steps_run += 1
-        self.elements_drawn += len(elements)
+        if last_resp.get("ok", True):
+            self.elements_drawn += len(elements)
         if saved_frame and frame_path:
             self.frames.append(frame_path)
 
