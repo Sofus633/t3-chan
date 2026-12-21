@@ -1,6 +1,6 @@
 # t3-chan configuration
 # Location: ${XDG_CONFIG_HOME:-$HOME/.config}/t3-chan/config
-# Edit this file and restart t3-chan-ptt (`systemctl --user restart t3-chan-ptt`),
+# Edit this file and reload/restart t3-chan (`systemctl --user restart t3-chan`),
 # or run `t3-chan probe` to interactively pick your push-to-talk button.
 
 # ── Persona & Display ───────────────────────────────────────────────────────

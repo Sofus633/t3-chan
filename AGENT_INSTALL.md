@@ -100,7 +100,7 @@ cd t3-chan
 
 Optional flags:
 - `--whisper-model base` (faster/smaller on low-CPU machines; default `small`)
-- `--no-control` (skip Pilot `/dev/uinput` desktop control binary, Python deps, and `t3-chan-control.service`)
+- `--no-control` (skip Pilot `/dev/uinput` desktop control binary and Python deps)
 - `--compat-t3-voice` (also creates `t3-voice*` symlinks for legacy scripts)
 - `--dry-run` (verify exact commands first)
 
@@ -156,7 +156,7 @@ Expected results:
 - Accessibility Type-to-Talk can be bound via `t3-chan probe --type` or `TYPE_COMBO="super+shift+t"` in `~/.config/t3-chan/config` (or by binding `t3-chan type` in the compositor).
 - Finally, tell the user to run `t3-chan probe` in their terminal and press their desired push-to-talk mouse button or key, then restart the daemon with:
   ```bash
-  systemctl --user restart t3-chan-ptt
+  systemctl --user restart t3-chan
   ```
 
 ---
@@ -169,7 +169,7 @@ Expected results:
 | `pw-record: command not found` | PipeWire CLI tools missing | Install `pipewire` / `pipewire-bin` / `pipewire-utils` |
 | `t3-chan-bubble` says `Missing required Wayland globals` | Compositor lacks `wlr-layer-shell` (e.g. GNOME/X11) | Set `AVATAR_ENABLED=0` and `BUBBLE_ENABLED=0` in `~/.config/t3-chan/config` |
 | `whisper-cli not found` | Build failed or custom path | Run `./install.sh --no-system-deps --no-tts --no-avatar` or set `WHISPER_CLI=/path/to/whisper-cli` |
-| Wrong mouse button triggers PTT | Default `PTT_KEYCODE=275` doesn't match user's mouse | Run `t3-chan probe` and `systemctl --user restart t3-chan-ptt` |
+| Wrong mouse button triggers PTT | Default `PTT_KEYCODE=275` doesn't match user's mouse | Run `t3-chan probe` and `systemctl --user restart t3-chan` |
 | `/dev/uinput is not writable` | Missing `input` group or udev rule for `uinput` | Add udev rule from Step 4, ensure user is in `input` group, re-login |
 | `Missing python-evdev or python-pillow` | Control Python packages not installed | Install `python-evdev python-pillow` (Arch) / `python3-evdev python3-pil` (Debian/Ubuntu) / `python3-evdev python3-pillow` (Fedora) / `python3-evdev python3-Pillow` (openSUSE) |
 | Browser goes Back when holding mouse thumb button | Compositor forwards mouse side button | Add button-swallow rule from `docs/COMPOSITORS.md` |

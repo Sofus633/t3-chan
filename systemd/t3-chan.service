@@ -1,0 +1,14 @@
+[Unit]
+Description=t3-chan unified daemon (PTT, control, overlays, and avatar)
+PartOf=graphical-session.target
+After=graphical-session.target pipewire.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/t3-chan-daemon
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

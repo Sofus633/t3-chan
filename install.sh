@@ -134,7 +134,7 @@ detect_compositor() {
 do_uninstall() {
     info "Uninstalling t3-chan from $BIN_DIR..."
     if [[ $DO_SYSTEMD -eq 1 ]]; then
-        for svc in t3-chan-ptt.service t3-chan-bubble.service t3-chan-draw.service t3-chan-control.service waifuland.service; do
+        for svc in t3-chan.service t3-chan-ptt.service t3-chan-bubble.service t3-chan-draw.service t3-chan-control.service waifuland.service; do
             if command -v systemctl >/dev/null 2>&1; then
                 run systemctl --user disable --now "$svc" 2>/dev/null || true
             fi
@@ -144,7 +144,7 @@ do_uninstall() {
             run systemctl --user daemon-reload 2>/dev/null || true
         fi
     fi
-    for b in t3-chan t3-chan-ptt t3-chan-tts t3-chan-bubble t3-chan-draw t3-chan-control t3-chan-doctor t3-voice t3-voice-ptt t3-voice-tts t3-voice-bubble waifuland waifuland-ctl; do
+    for b in t3-chan t3-chan-daemon t3-chan-ptt t3-chan-tts t3-chan-bubble t3-chan-draw t3-chan-control t3-chan-doctor t3-voice t3-voice-ptt t3-voice-tts t3-voice-bubble waifuland waifuland-ctl; do
         run rm -f "$BIN_DIR/$b"
     done
     ok "Removed t3-chan binaries$([[ $DO_SYSTEMD -eq 1 ]] && echo ' and systemd services')."
@@ -205,7 +205,7 @@ install_system_deps() {
 install_core_bins() {
     info "Installing t3-chan executables to $BIN_DIR..."
     run mkdir -p "$BIN_DIR" "$CONFIG_DIR" "$DATA_DIR"
-    for f in t3-chan t3-chan-ptt t3-chan-tts; do
+    for f in t3-chan t3-chan-daemon t3-chan-ptt t3-chan-tts; do
         run install -Dm755 "$REPO_DIR/bin/$f" "$BIN_DIR/$f"
     done
     if [[ $DO_CONTROL -eq 1 ]]; then
@@ -386,32 +386,20 @@ install_unit() {
 
 install_systemd() {
     [[ $DO_SYSTEMD -eq 1 ]] || { info "Skipping systemd units (--no-systemd)"; return 0; }
-    command -v systemctl >/dev/null 2>&1 || { warn "systemctl not found; skipping systemd user services"; return 0; }
-    info "Installing systemd user services to $SYSTEMD_DIR..."
+    command -v systemctl >/dev/null 2>&1 || { warn "systemctl not found; skipping systemd user service"; return 0; }
+    info "Installing unified systemd user service (t3-chan.service) to $SYSTEMD_DIR..."
     run mkdir -p "$SYSTEMD_DIR"
-    install_unit t3-chan-ptt.service
-    if [[ $DO_CONTROL -eq 1 ]]; then
-        install_unit t3-chan-control.service
-    fi
-    if [[ $DO_AVATAR -eq 1 ]]; then
-        install_unit t3-chan-bubble.service
-        if [[ $DO_CONTROL -eq 1 && -f "$REPO_DIR/systemd/t3-chan-draw.service" ]]; then
-            install_unit t3-chan-draw.service
+    # Migrate away from legacy split units so daemons do not run twice.
+    for old_svc in t3-chan-ptt.service t3-chan-control.service t3-chan-bubble.service t3-chan-draw.service waifuland.service; do
+        if [[ -f "$SYSTEMD_DIR/$old_svc" ]]; then
+            run systemctl --user disable --now "$old_svc" 2>/dev/null || true
+            run rm -f "$SYSTEMD_DIR/$old_svc"
         fi
-        if [[ -x "$BIN_DIR/waifuland" || $DRY_RUN -eq 1 ]]; then
-            install_unit waifuland.service
-        fi
-    fi
+    done
+    install_unit t3-chan.service
     run systemctl --user daemon-reload || true
-    run systemctl --user enable --now t3-chan-ptt.service || warn "Could not start t3-chan-ptt.service now"
-    if [[ $DO_CONTROL -eq 1 ]]; then
-        run systemctl --user enable --now t3-chan-control.service || warn "Could not start t3-chan-control.service now"
-    fi
-    if [[ $DO_AVATAR -eq 1 ]]; then
-        run systemctl --user enable --now t3-chan-bubble.service || true
-        [[ -x "$BIN_DIR/waifuland" ]] && { run systemctl --user enable --now waifuland.service || true; }
-    fi
-    ok "systemd user services configured"
+    run systemctl --user enable --now t3-chan.service || warn "Could not start t3-chan.service now"
+    ok "systemd user service (t3-chan.service) configured"
 }
 
 check_post_install() {

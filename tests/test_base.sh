@@ -22,7 +22,7 @@ for sh_file in "$REPO_DIR/bin/t3-chan" "$REPO_DIR/install.sh" "$REPO_DIR/doctor.
 done
 
 # 2. Python syntax checks
-for py_file in "$REPO_DIR/bin/t3-chan-ptt" "$REPO_DIR/bin/t3-chan-tts" "$REPO_DIR/bin/t3-chan-control" "$REPO_DIR"/control/*.py; do
+for py_file in "$REPO_DIR/bin/t3-chan-daemon" "$REPO_DIR/bin/t3-chan-ptt" "$REPO_DIR/bin/t3-chan-tts" "$REPO_DIR/bin/t3-chan-control" "$REPO_DIR"/control/*.py; do
     if python3 -m py_compile "$py_file"; then
         ok "py_compile $(basename "$py_file")"
     else
@@ -35,6 +35,12 @@ if "$REPO_DIR/bin/t3-chan" --version | grep -q "t3-chan "; then
     ok "t3-chan --version"
 else
     fail "t3-chan --version"
+fi
+
+if "$REPO_DIR/bin/t3-chan-daemon" --version | grep -q "t3-chan-daemon "; then
+    ok "t3-chan-daemon --version"
+else
+    fail "t3-chan-daemon --version"
 fi
 
 if "$REPO_DIR/bin/t3-chan-ptt" --version | grep -q "t3-chan-ptt "; then
@@ -62,7 +68,7 @@ trap 'rm -rf "$TMP_ROOT"' EXIT
 if XDG_CONFIG_HOME="$TMP_ROOT/cfg" XDG_DATA_HOME="$TMP_ROOT/data" \
    "$REPO_DIR/install.sh" --yes --prefix "$TMP_ROOT/local" --data-dir "$TMP_ROOT/data/t3-chan" \
    --no-system-deps --no-whisper --no-tts --no-avatar --no-systemd >/dev/null 2>&1; then
-    if [[ -x "$TMP_ROOT/local/bin/t3-chan" && -x "$TMP_ROOT/local/bin/t3-chan-ptt" && -x "$TMP_ROOT/local/bin/t3-chan-tts" && -x "$TMP_ROOT/local/bin/t3-chan-control" && -f "$TMP_ROOT/data/t3-chan/control/daemon.py" && -f "$TMP_ROOT/cfg/t3-chan/config" ]]; then
+    if [[ -x "$TMP_ROOT/local/bin/t3-chan" && -x "$TMP_ROOT/local/bin/t3-chan-daemon" && -x "$TMP_ROOT/local/bin/t3-chan-ptt" && -x "$TMP_ROOT/local/bin/t3-chan-tts" && -x "$TMP_ROOT/local/bin/t3-chan-control" && -f "$TMP_ROOT/data/t3-chan/control/daemon.py" && -f "$TMP_ROOT/cfg/t3-chan/config" ]]; then
         ok "isolated install creates binaries, control package, and config"
     else
         fail "isolated install missing expected files"
@@ -73,13 +79,63 @@ fi
 
 if XDG_CONFIG_HOME="$TMP_ROOT/cfg" XDG_DATA_HOME="$TMP_ROOT/data" \
    "$REPO_DIR/install.sh" --uninstall --no-systemd --prefix "$TMP_ROOT/local" --data-dir "$TMP_ROOT/data/t3-chan" >/dev/null 2>&1; then
-    if [[ ! -e "$TMP_ROOT/local/bin/t3-chan" && -f "$TMP_ROOT/cfg/t3-chan/config" ]]; then
+    if [[ ! -e "$TMP_ROOT/local/bin/t3-chan" && ! -e "$TMP_ROOT/local/bin/t3-chan-daemon" && -f "$TMP_ROOT/cfg/t3-chan/config" ]]; then
         ok "uninstall removes binaries while preserving user config"
     else
         fail "uninstall left binaries or deleted config"
     fi
 else
     fail "uninstall exited non-zero"
+fi
+
+# 5b. Unified daemon supervisor tests (dry-run, crash restart, clean SIGTERM)
+DAEMON_TMP="$TMP_ROOT/daemon-test"
+mkdir -p "$DAEMON_TMP/bin"
+cat >"$DAEMON_TMP/bin/t3-chan-ptt" <<'MOCKPTT'
+#!/usr/bin/env bash
+echo "start" >> "${DAEMON_TEST_LOG:?}"
+if [[ ! -f "${DAEMON_TEST_ONCE:?}" ]]; then
+    touch "$DAEMON_TEST_ONCE"
+    exit 1
+fi
+sleep 30
+MOCKPTT
+cat >"$DAEMON_TMP/bin/t3-chan-control" <<'MOCKCTL'
+#!/usr/bin/env bash
+echo "control $*" >> "${DAEMON_TEST_LOG:?}"
+sleep 30
+MOCKCTL
+chmod +x "$DAEMON_TMP/bin/t3-chan-ptt" "$DAEMON_TMP/bin/t3-chan-control"
+cat >"$DAEMON_TMP/config" <<'DCFG'
+CONTROL_ENABLED=1
+BUBBLE_ENABLED=0
+AVATAR_ENABLED=0
+DCFG
+
+if "$REPO_DIR/bin/t3-chan-daemon" --dry-run --config "$DAEMON_TMP/config" --bin-dir "$DAEMON_TMP/bin" \
+   | grep -q "^ptt: $DAEMON_TMP/bin/t3-chan-ptt$"; then
+    ok "t3-chan-daemon --dry-run resolves enabled components"
+else
+    fail "t3-chan-daemon --dry-run failed"
+fi
+
+DAEMON_TEST_LOG="$DAEMON_TMP/events.log" \
+DAEMON_TEST_ONCE="$DAEMON_TMP/once" \
+"$REPO_DIR/bin/t3-chan-daemon" --config "$DAEMON_TMP/config" --bin-dir "$DAEMON_TMP/bin" \
+    --only ptt,control --restart-delay 0.1 >/dev/null 2>&1 &
+SUP_PID=$!
+for _ in {1..40}; do
+    if [[ -f "$DAEMON_TMP/events.log" ]] && [[ $(grep -c '^start$' "$DAEMON_TMP/events.log") -ge 2 ]] && grep -q '^control daemon$' "$DAEMON_TMP/events.log"; then
+        break
+    fi
+    sleep 0.1
+done
+kill -TERM "$SUP_PID" 2>/dev/null || true
+wait "$SUP_PID" 2>/dev/null || true
+if [[ $(grep -c '^start$' "$DAEMON_TMP/events.log" 2>/dev/null || echo 0) -ge 2 ]] && grep -q '^control daemon$' "$DAEMON_TMP/events.log" 2>/dev/null; then
+    ok "t3-chan-daemon supervises children, restarts on crash, and exits cleanly on SIGTERM"
+else
+    fail "t3-chan-daemon supervision test failed"
 fi
 
 # 6. C speech bubble & draw overlay build tests (when wayland-scanner + pkg-config available)

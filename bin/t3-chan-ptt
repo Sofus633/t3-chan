@@ -308,7 +308,7 @@ def update_config_button(keycode: int, keyname: str, device_name: str, stable_pa
     if stable_path:
         print(f"  PTT_DEVICE={stable_path}")
     print(f"  PTT_MATCH={device_name}")
-    print("Restart the daemon to apply:  systemctl --user restart t3-chan-ptt")
+    print("Restart the daemon to apply:  systemctl --user restart t3-chan")
 
 
 def update_config_type_keybind(
@@ -334,7 +334,7 @@ def update_config_type_keybind(
     if stable_path:
         print(f"  TYPE_DEVICE={stable_path}")
     print(f"  Device: {device_name}")
-    print("Restart the daemon to apply:  systemctl --user restart t3-chan-ptt")
+    print("Restart the daemon to apply:  systemctl --user restart t3-chan")
 
 
 def list_devices() -> None:
