@@ -491,14 +491,67 @@ def apply_model_to_open_threads(provider: str, model: str, reasoning: dict[str, 
     return ok_any
 
 
-def set_talk_model(provider: str | None, model: str | None) -> dict[str, Any]:
+def _resolve_talk_model(
+    provider: str,
+    model: str,
+    enabled: set[str] | None,
+) -> tuple[str, str, str | None]:
+    """Normalize and validate (provider, model) against enabled T3 providers.
+
+    Handles single-arg slash specs (e.g. ``opencode/colibri/qwen4`` or
+    ``colibri/qwen4``) and mistakenly split nested slugs (e.g. provider
+    ``colibri``, model ``qwen4`` -> ``opencode`` / ``colibri/qwen4``).
+    Returns ``(provider, model, error_message)``.
+    """
     provider = str(provider or "").strip()
     model = str(model or "").strip()
-    if provider in ("default", "-"):
-        provider = ""
-        model = ""
-    if provider and not model:
-        return {"ok": False, "error": "model is required with provider"}
+    if provider in ("", "default", "-"):
+        return "", "", None
+
+    catalog = _discover_provider_catalog(enabled=enabled)
+
+    # Already a valid enabled provider with an explicit model
+    if model and (enabled is None or provider in enabled):
+        return provider, model, None
+
+    combined = f"{provider}/{model}" if model else provider
+
+    # 1. Exact full key match (e.g. "opencode/colibri/qwen4" or "antigravity/gemini-4-neon")
+    for p, m, _ in catalog:
+        if p and m and model_key(p, m) == combined:
+            return p, m, None
+
+    # 2. Exact model slug match across enabled providers (e.g. "colibri/qwen4" -> opencode)
+    slug_matches = [(p, m) for p, m, _ in catalog if p and m == combined]
+    if len(slug_matches) == 1:
+        return slug_matches[0][0], slug_matches[0][1], None
+
+    # 3. Single-arg "provider/model" where provider is enabled (even if not in cache yet)
+    if not model and "/" in provider:
+        p_part, m_part = provider.split("/", 1)
+        p_part, m_part = p_part.strip(), m_part.strip()
+        if p_part and m_part and (enabled is None or p_part in enabled):
+            return p_part, m_part, None
+
+    if not model:
+        return provider, model, "model is required with provider"
+
+    if enabled is not None and provider not in enabled:
+        avail = ", ".join(sorted(enabled))
+        return (
+            provider,
+            model,
+            f"Provider '{provider}' is not enabled in T3 Code (enabled: {avail})",
+        )
+
+    return provider, model, None
+
+
+def set_talk_model(provider: str | None, model: str | None) -> dict[str, Any]:
+    enabled = enabled_providers()
+    provider, model, err = _resolve_talk_model(provider or "", model or "", enabled)
+    if err:
+        return {"ok": False, "error": err}
     reasoning = reasoning_option_for(provider, model)
     _write_config_vars({
         "T3_PROVIDER": provider,

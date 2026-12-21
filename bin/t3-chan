@@ -222,6 +222,8 @@ EOF
 speak_ack() {
     [[ ${TTS_ENABLED:-1} -eq 1 && ${TTS_ACK_ENABLED:-1} -eq 1 ]] || return 0
     local kind="$1" raw="$2"
+    local ack_gen=""
+    ack_gen=$(cat "$TTS_GEN_FILE" 2>/dev/null || true)
     (
         local ack
         ack=$(python3 - "$kind" "$raw" "${TTS_ACK_LLM_URL:-}" "${TTS_ACK_LLM_MODEL:-}" "$ACK_HISTORY" "$PERSONA_NAME" "${TTS_ACK_REASONING_EFFORT:-}" <<'EOF'
@@ -308,6 +310,11 @@ EOF
         )
         ack_history_append "user" "$raw"
         [[ -n ${ack//[[:space:]]/} ]] || exit 0
+        local cur_gen
+        cur_gen=$(cat "$TTS_GEN_FILE" 2>/dev/null || true)
+        if [[ -n $ack_gen && $cur_gen != "$ack_gen" ]]; then
+            exit 0
+        fi
         speak "$ack" --no-auto-hide --thinking-after --no-motion
     ) </dev/null >/dev/null 2>&1 6>&- 8>&- 9>&- &
 }
@@ -878,6 +885,8 @@ run_parallel_task() {
     out=$(printf '%s' "$payload" | "$T3_BIN" thread start "$T3_PROJECT" "${model_args[@]}" --generate-title --wait --json - 2>>"$LOG") || rc=$?
     if [[ $rc -ne 0 ]]; then
         log "parallel task exited with status $rc; skipping stale reply"
+        stop_tts
+        bubble_hide
         avatar_schedule_hide
         return $rc
     fi
@@ -946,6 +955,8 @@ run_subagent() {
         exec 6>&-
         if [[ $rc -ne 0 ]]; then
             log "sub-agent send exited with status $rc; skipping stale reply"
+            stop_tts
+            bubble_hide
             avatar_schedule_hide
             return $rc
         fi
@@ -1169,6 +1180,8 @@ send_to_t3() {
         exec 6>&-
         if [[ $rc -ne 0 ]]; then
             log "thread send exited with status $rc (cancelled/failed); skipping stale reply"
+            stop_tts
+            bubble_hide
             avatar_schedule_hide
             return $rc
         fi
@@ -1206,6 +1219,8 @@ send_to_t3() {
                 if [[ $wait_rc -ne 0 ]]; then
                     exec 6>&-
                     log "initial turn on $tid ended with status $wait_rc; skipping stale reply"
+                    stop_tts
+                    bubble_hide
                     avatar_schedule_hide
                     return $wait_rc
                 fi
@@ -1215,13 +1230,14 @@ send_to_t3() {
             exec 6>&-
             exec 8>&-
             log "ERROR: failed to create thread (rc=$rc). Output: $out"
+            stop_tts
             if [[ ${#model_args[@]} -eq 0 ]]; then
                 notify "No default model set — pick a Talk model first"
                 speak "No default model is set for this project. Right-click to pick a talk model."
             else
                 notify "Failed to start T3 thread (see log)"
+                speak "Sorry, I couldn't start the T3 thread. Check the selected talk model."
             fi
-            avatar_schedule_hide
             return 1
         fi
     fi

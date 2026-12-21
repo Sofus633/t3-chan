@@ -1431,6 +1431,79 @@ class TestExplanationMode(unittest.TestCase):
                 os.environ.clear()
                 os.environ.update(old)
 
+    def test_set_talk_model_resolves_nested_slug_and_rejects_disabled_provider(self):
+        from control.talk_models import set_talk_model
+
+        with tempfile.TemporaryDirectory() as td:
+            t3home = os.path.join(td, "t3home")
+            caches = os.path.join(t3home, "caches")
+            userdata = os.path.join(t3home, "userdata")
+            os.makedirs(caches, exist_ok=True)
+            os.makedirs(userdata, exist_ok=True)
+            with open(os.path.join(userdata, "settings.json"), "w", encoding="utf-8") as f:
+                json.dump({
+                    "providerInstances": {
+                        "opencode": {"enabled": True, "driverKind": "opencode"},
+                        "antigravity": {"enabled": True, "driverKind": "antigravity"},
+                        "disabledProv": {"enabled": False, "driverKind": "grok"},
+                    }
+                }, f)
+            with open(os.path.join(caches, "opencode.json"), "w", encoding="utf-8") as f:
+                json.dump({
+                    "models": [{
+                        "slug": "colibri/qwen4",
+                        "name": "Qwen4-35B-A3B UD-Q4_K_M",
+                    }]
+                }, f)
+
+            cfg = os.path.join(td, "config")
+            state = os.path.join(td, "state")
+            thread = os.path.join(state, "t3-chan", "current_thread")
+            os.makedirs(os.path.dirname(thread), exist_ok=True)
+            with open(cfg, "w", encoding="utf-8") as f:
+                f.write('T3_PROVIDER="antigravity"\nT3_MODEL="gemini-4-neon"\n')
+            with open(thread, "w", encoding="utf-8") as f:
+                f.write("mcp:keep-me\n")
+
+            old = os.environ.copy()
+            try:
+                os.environ["T3_CHAN_CONFIG"] = cfg
+                os.environ["XDG_STATE_HOME"] = state
+                os.environ["T3CODE_HOME"] = t3home
+                os.environ.pop("T3_CHAN_T3_SETTINGS", None)
+                os.environ["T3_CHAN_SKIP_MODEL_APPLY"] = "1"
+
+                # Invalid / disabled provider must fail without clobbering config or thread
+                bad = set_talk_model("disabledProv", "grok-4.6")
+                self.assertFalse(bad["ok"])
+                self.assertTrue(os.path.exists(thread))
+                with open(cfg, encoding="utf-8") as f:
+                    self.assertIn('T3_PROVIDER="antigravity"', f.read())
+
+                # Mistakenly split OpenCode nested slug ("colibri", "qwen4") resolves to opencode / colibri/qwen4
+                res = set_talk_model("colibri", "qwen4")
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["provider"], "opencode")
+                self.assertEqual(res["model"], "colibri/qwen4")
+                with open(cfg, encoding="utf-8") as f:
+                    text = f.read()
+                self.assertIn('T3_PROVIDER="opencode"', text)
+                self.assertIn('T3_MODEL="colibri/qwen4"', text)
+
+                # Single-arg forms also resolve cleanly
+                res2 = set_talk_model("colibri/qwen4", "")
+                self.assertTrue(res2["ok"])
+                self.assertEqual(res2["provider"], "opencode")
+                self.assertEqual(res2["model"], "colibri/qwen4")
+
+                res3 = set_talk_model("opencode/colibri/qwen4", "")
+                self.assertTrue(res3["ok"])
+                self.assertEqual(res3["provider"], "opencode")
+                self.assertEqual(res3["model"], "colibri/qwen4")
+            finally:
+                os.environ.clear()
+                os.environ.update(old)
+
 
 if __name__ == "__main__":
     unittest.main()
